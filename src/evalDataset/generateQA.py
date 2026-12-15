@@ -18,8 +18,8 @@ llm = ChatGoogleGenerativeAI(
     google_api_key=SELECTED_API_KEY
 )
 
-DATASET_PATH = "./Dataset/HypeRelDocRED/train/train_enriched_v3.jsonl"
-OUTPUT_PATH = "./results/graphrag_evaluation_qa.json"
+DATASET_PATH = "./archive/data/train_enriched_v3.jsonl"
+OUTPUT_PATH = "./results/eval/graphrag_evaluation_qa.json"
 
 # 무료 티어 제한을 고려하여 뽑아낼 '랜덤 문서'의 총 개수 설정 (예: 10개)
 SAMPLE_SIZE = 15

@@ -1,6 +1,18 @@
 # HypeRelDocRED: Does Hyper-Relational Context Help GraphRAG?
 
-> **Status: paused (June 2026), unfinished.** This was a personal research project carried out in the first half of 2026. The dataset is not complete and the evaluation is small-scale and LLM-judged. Treat the numbers below as preliminary evidence, not a benchmark result.
+> **Status: resumed (December 2026).** The first phase ran from January to June 2026 and produced the dataset versions and the preliminary, LLM-judged results below. The current phase finishes the dataset and replaces the preliminary evaluation with an independent QA set, standard baselines and exact-match / F1 scores. See the [roadmap](#roadmap-december-2026--january-2027).
+
+## Roadmap (December 2026 – January 2027)
+
+- [x] LLM backend that also runs on OpenAI-compatible endpoints (Edinburgh ELM, Qwen), plus a script to compare dataset versions
+- [x] Repository clean-up: earlier versions and spring 2026 results moved to `archive/`
+- [ ] Check Qwen output against the Gemini v6 output on a 20-document sample
+- [ ] Finish v6 over the whole train split
+- [ ] Independent, human-checked QA set (~200 questions written from the source text, not from either graph)
+- [ ] Entity matching in Cypher retrieval that tolerates name variants
+- [ ] Baselines on the same questions: text-chunk RAG, plain-triple GraphRAG, [HyperGraphRAG](https://github.com/LHRLAB/HyperGraphRAG)
+- [ ] Evaluation with exact match / F1 and an LLM judge from a different model family; ablations by qualifier type
+- [ ] Release the dataset on Hugging Face with a short technical report
 
 ## Motivation
 
@@ -33,7 +45,7 @@ The enrichment was built iteratively. Each round exposed problems that shaped th
 
 ### v2 – v4: single-pass enrichment
 
-Each Re-DocRED document and its existing triples were sent to the LLM, which attached qualifiers and added triples the original annotation had missed (`Dataset/creatingNewData.py`, `creatingNewData2.py`). Early versions used a looser qualifier set (including `ROLE`); v4 settled on 5W1H.
+Each Re-DocRED document and its existing triples were sent to the LLM, which attached qualifiers and added triples the original annotation had missed (now `archive/scripts/enrich_v2_v4.py` and `archive/scripts/enrich_v5.py`). Early versions used a looser qualifier set (including `ROLE`); v4 settled on 5W1H.
 
 Inspecting the v4 graphs showed recurring problems:
 
@@ -47,38 +59,40 @@ Inspecting the v4 graphs showed recurring problems:
 
 A second LLM call takes the existing triples and returns **only the ones that need fixing**: wrong P-IDs, duplicate vertices to merge, duplicate edges to remove, and wrong or vague qualifiers. It is explicitly told not to add new triples, to keep each call focused. A rule-based step (`Dataset/postProcess.py`) then normalises qualifier types, drops invalid ones and removes isolated nodes.
 
-![v4 vs v5](docs/v4_vs_v5.png)
-*Left: v4 (14 edges, 14 vertices). Right: v5 after the correction pass (13 edges, 12 vertices). Duplicate entities are merged and the separate "Ambassador" subgraph is reconnected to New Zealand.*
+On one example document, the correction pass took the graph from 14 edges and 14 vertices (v4) to 13 edges and 12 vertices (v5): duplicate entities were merged and a separate "Ambassador" subgraph was reconnected to New Zealand.
 
 ### v6: second pass for missing relations
 
-GraphRAG testing showed that many answers failed because a relation was never extracted — the LLM had judged it "unimportant". v6 (`Dataset/creatingNewData3.py`, built from `v4_clean`) runs two calls per document:
+GraphRAG testing showed that many answers failed because a relation was never extracted — the LLM had judged it "unimportant". v6 (`Dataset/enrich_v6.py`, built from `v4_clean`) runs two calls per document:
 
 1. **Recall pass** — add missing relations. If a missing fact fits as a qualifier on an existing edge, attach it there; otherwise create a new triple. Vague `MISC` entities are either retyped (e.g. to `EVENT`) or demoted to a qualifier.
 2. **Correction pass** — fix P-IDs, merge duplicate edges (taking into account edges that differ only in a qualifier, such as two `WHEN` values), unify entities, and remove unsupported edges.
 
-![v4 vs v6](docs/v4_vs_v6.png)
-*Left: v4. Right: v6. The isolated node is connected, and dates, genre and award nominations that v4 missed are now in the graph.*
+Compared with v4 on the same document, v6 connects a previously isolated node and adds the dates, genre and award nominations that v4 missed. Side-by-side graphs are in `results/graphs/` (e.g. `kg_compare.html`).
 
 ### Dataset versions
 
 Only the `train` split has been processed (Re-DocRED train has ~3,000 documents).
 
-| File (`Dataset/HypeRelDocRED/train/`) | Documents | Triples | Qualifiers | Notes |
-|---|---:|---:|---:|---|
-| `train_enriched_v2.jsonl` | 743 | 8,965 | 6,086 | early qualifier set |
-| `train_enriched_v3.jsonl` | 584 | 6,362 | 4,383 | early qualifier set |
-| `train_enriched_v4.jsonl` | 2,970 | 41,488 | 42,270 | 5W1H; used for the LLM-judge evaluations below |
-| `train_enriched_v4_clean.jsonl` | 2,970 | 41,465 | 38,793 | v4 after cleaning |
-| `train_enriched_v5.jsonl` | 1,080 | 14,386 | 12,827 | correction pass (partial) |
-| `train_enriched_v5_clean.jsonl` | 1,053 | 14,017 | 12,483 | v5 after `postProcess.py` |
-| `train_enriched_v6.jsonl` | 1,512 | 23,399 | 22,997 | recall + correction passes; **partial** (stopped when the project paused) |
+Current versions are in `Dataset/HypeRelDocRED/train/`; superseded ones are in `archive/data/`.
 
-## Evaluation
+| File | Location | Documents | Triples | Qualifiers | Notes |
+|---|---|---:|---:|---:|---|
+| `train_enriched_v2.jsonl` | archive | 743 | 8,965 | 6,086 | early qualifier set |
+| `train_enriched_v3.jsonl` | archive | 584 | 6,362 | 4,383 | early qualifier set |
+| `train_enriched_v4.jsonl` | current | 2,970 | 41,488 | 42,270 | 5W1H; used for the LLM-judge evaluations below |
+| `train_enriched_v4_clean.jsonl` | current | 2,970 | 41,465 | 38,793 | v4 after cleaning; input to v6 |
+| `train_enriched_v5.jsonl` | archive | 1,080 | 14,386 | 12,827 | correction pass (partial) |
+| `train_enriched_v5_clean.jsonl` | archive | 1,053 | 14,017 | 12,483 | v5 after `postProcess.py` |
+| `train_enriched_v6.jsonl` | current | 1,512 | 23,399 | 22,997 | recall + correction passes; **partial**, being completed |
+
+## Preliminary evaluation (spring 2026)
+
+Per-run spreadsheets from this phase are in `archive/results/`.
 
 ### Knowledge graphs
 
-Both datasets were loaded into Neo4j as separate databases — `original` (plain Re-DocRED triples) and `hyper` (HypeRelDocRED, qualifiers stored on edges) — using `src/KGConstruction/`. `src/buildKG/` renders single documents as interactive HTML graphs (vis.js); examples are in `KGs/`, `results/` and `kg_compare.html`.
+Both datasets were loaded into Neo4j as separate databases — `original` (plain Re-DocRED triples) and `hyper` (HypeRelDocRED, qualifiers stored on edges) — using `src/KGConstruction/`. `src/buildKG/` renders single documents as interactive HTML graphs (vis.js); examples are in `results/graphs/`.
 
 ### GraphRAG QA pipeline (`src/evalDataset/graphRAG.py`)
 
@@ -133,7 +147,7 @@ Example questions from this test: *"What was the worldwide sales figure for Maev
 - **Low absolute scores and many ties.** Both systems often failed, which points at retrieval as much as at graph content.
 - **No standard baselines** such as text-chunk RAG or existing GraphRAG frameworks.
 
-## If the project is resumed
+## Open problems carried into the current phase
 
 - Finish v6 over the full train split, then the validation and test splits
 - Improve Cypher retrieval (entity matching that tolerates name variants)
@@ -145,25 +159,33 @@ Example questions from this test: *"What was the worldwide sales figure for Maev
 
 ```
 Dataset/
-  HypeRelDocRED/train/     enriched dataset versions (JSONL, Re-DocRED format + qualifiers)
-  loadingDataset.py        download Re-DocRED / HyperRED from Hugging Face, export to JSONL
-  creatingNewData*.py      LLM enrichment scripts (successive iterations; v3 script = v6 pipeline)
+  HypeRelDocRED/train/     current dataset versions (v4, v4_clean, v6) in Re-DocRED JSONL format + qualifiers
+  enrich_v6.py             v6 enrichment pipeline (recall pass + correction pass)
+  llm_backend.py           LLM calls: Gemini or any OpenAI-compatible endpoint (e.g. ELM)
+  compare_versions.py      compare two dataset files document by document
   postProcess.py           rule-based cleaning
+  loadingDataset.py        download Re-DocRED / HyperRED from Hugging Face, export to JSONL
 src/
   KGConstruction/          load original and hyper-relational graphs into Neo4j
   buildKG/                 render document graphs as HTML
   evalDataset/             dataset-quality judge, QA generation, GraphRAG comparison
-KGs/, results/             example graph visualisations and evaluation outputs
-docs/                      figures for this README
-*.xlsx                     per-run evaluation results (timestamped)
+results/
+  graphs/                  example graph visualisations (open in a browser)
+  eval/                    evaluation outputs; new runs write their spreadsheets here
+archive/
+  data/                    superseded dataset versions (v2, v3, v5, v5_clean)
+  scripts/                 enrichment scripts for v2–v4 and v5
+  results/                 per-run spreadsheets from spring 2026
+  graphs/                  earlier graph visualisations
+lib/                       vis.js helpers used by the HTML graphs
 ```
 
 ## Running it
 
-Requirements: Python 3.10+, a Neo4j instance, and Gemini API keys.
+Requirements: Python 3.10+, a Neo4j instance, and either Gemini API keys or an OpenAI-compatible endpoint (see below).
 
 ```bash
-pip install datasets google-genai pydantic python-dotenv pandas openpyxl matplotlib langchain-community neo4j
+pip install datasets google-genai openai pydantic python-dotenv pandas openpyxl matplotlib langchain-community neo4j
 ```
 
 1. **Get the source data.** The original datasets are not redistributed here. Download them from Hugging Face with `Dataset/loadingDataset.py` (`tonytan48/Re-DocRED`, `declare-lab/HyperRED`).
@@ -180,7 +202,7 @@ pip install datasets google-genai pydantic python-dotenv pandas openpyxl matplot
 
 ### Using an OpenAI-compatible endpoint (e.g. Edinburgh ELM)
 
-The v6 pipeline (`Dataset/creatingNewData3.py`) calls the LLM through `Dataset/llm_backend.py`, which supports Gemini (default) and any OpenAI-compatible API. Add to `.env`:
+The v6 pipeline (`Dataset/enrich_v6.py`) calls the LLM through `Dataset/llm_backend.py`, which supports Gemini (default) and any OpenAI-compatible API. Add to `.env`:
 
 ```
 LLM_BACKEND=openai
@@ -192,8 +214,8 @@ LLM_MODEL=...              # model name as the endpoint lists it
 Run a small sample first and compare it with the existing Gemini output:
 
 ```bash
-pip install openai
-python Dataset/creatingNewData3.py --output Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl --start 0 --limit 20
+
+python Dataset/enrich_v6.py --output Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl --start 0 --limit 20
 python Dataset/compare_versions.py \
     --a Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl --a-name gemini \
     --b Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl --b-name qwen

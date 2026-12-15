@@ -25,7 +25,7 @@ if not API_KEYS:
 current_key_idx = 0
 
 ORIGINAL_DATASET_PATH = "./Dataset/Re-DocRED"
-V2_DATASET_PATH = "./Dataset/HypeRelDocRED/train/train_enriched_v2.jsonl"
+V2_DATASET_PATH = "./archive/data/train_enriched_v2.jsonl"
 V4_DATASET_PATH = "./Dataset/HypeRelDocRED/train/train_enriched_v4.jsonl" # V4 경로
 SAMPLE_SIZE = 50 
 
@@ -231,7 +231,7 @@ def save_to_files(results, orig_avgs, v2_avgs, v4_avgs, metrics):
         rows.append(data)
     
     df = pd.DataFrame(rows)
-    excel_filename = f"eval_results_orig_v2_v4_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    excel_filename = f"results/eval/eval_results_orig_v2_v4_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
     df.to_excel(excel_filename, index=False)
     print(f"\n[+] 상세 데이터(사유 포함)가 {excel_filename}으로 저장되었습니다.")
 

@@ -206,7 +206,7 @@ def run_postprocess(input_file: str, output_file: str):
     
     
 if __name__ == "__main__":
-    INPUT_FILE  = "./Dataset/HypeRelDocRED/train/train_enriched_v5.jsonl"
-    OUTPUT_FILE = "./Dataset/HypeRelDocRED/train/train_enriched_v5_clean.jsonl"
+    INPUT_FILE  = "./archive/data/train_enriched_v5.jsonl"
+    OUTPUT_FILE = "./archive/data/train_enriched_v5_clean.jsonl"
 
     run_postprocess(INPUT_FILE, OUTPUT_FILE)
