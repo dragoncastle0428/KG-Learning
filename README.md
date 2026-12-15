@@ -178,6 +178,29 @@ pip install datasets google-genai pydantic python-dotenv pandas openpyxl matplot
 3. **Build the graphs** with the scripts in `src/KGConstruction/`. `graphRAG.py` expects two Neo4j databases named `original` and `hyper`; the construction scripts write to the default database, so set `Neo4jGraph(database=...)` accordingly before running each one.
 4. **Evaluate** with the scripts in `src/evalDataset/`.
 
+### Using an OpenAI-compatible endpoint (e.g. Edinburgh ELM)
+
+The v6 pipeline (`Dataset/creatingNewData3.py`) calls the LLM through `Dataset/llm_backend.py`, which supports Gemini (default) and any OpenAI-compatible API. Add to `.env`:
+
+```
+LLM_BACKEND=openai
+OPENAI_BASE_URL=...        # endpoint base URL
+OPENAI_API_KEY=...
+LLM_MODEL=...              # model name as the endpoint lists it
+```
+
+Run a small sample first and compare it with the existing Gemini output:
+
+```bash
+pip install openai
+python Dataset/creatingNewData3.py --output Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl --start 0 --limit 20
+python Dataset/compare_versions.py \
+    --a Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl --a-name gemini \
+    --b Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl --b-name qwen
+```
+
+`--start` / `--limit` select a slice of the input; re-running the same command resumes where the output file stopped.
+
 File paths are set as constants in each script; adjust them to the version you want to use.
 
 ## Data sources
