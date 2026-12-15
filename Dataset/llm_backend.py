@@ -11,6 +11,8 @@ For an OpenAI-compatible endpoint set:
   LLM_MODEL         model name as the endpoint lists it (e.g. a Qwen model on ELM)
   LLM_THINKING      0 to switch off thinking in reasoning models (Qwen3.5).
                     Default 1: thinking on (slower, usually better extraction)
+  LLM_THINKING_BUDGET  with thinking on, max reasoning tokens per call (vLLM
+                    thinking_token_budget; ignored if the server does not support it)
   LLM_TIMEOUT       seconds per call (default 300, thinking can take a while)
   LLM_VERBOSE       1 (default) prints time and token counts for each call
 
@@ -169,6 +171,10 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
     extra_body = None
     if os.getenv("LLM_THINKING", "1") == "0":
         extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+    elif os.getenv("LLM_THINKING_BUDGET"):
+        # vLLM: cap the reasoning tokens. Only works if the server enables it;
+        # otherwise it is ignored, so check the token counts with llm_ping.py.
+        extra_body = {"thinking_token_budget": int(os.getenv("LLM_THINKING_BUDGET"))}
 
     for attempt in range(1, max_retries + 1):
         try:
