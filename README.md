@@ -6,8 +6,8 @@
 
 - [x] LLM backend that also runs on OpenAI-compatible endpoints (Edinburgh ELM, Qwen), plus a script to compare dataset versions
 - [x] Repository clean-up: earlier versions and spring 2026 results moved to `archive/`
-- [ ] Check Qwen output against the Gemini v6 output on a 20-document sample
-- [ ] Finish v6 over the whole train split
+- [ ] Check v7 (Qwen) output against the Gemini v6 output on a 20-document sample
+- [ ] Run v7 over the whole train split (replaces the partial Gemini v6)
 - [ ] Independent, human-checked QA set (~200 questions written from the source text, not from either graph)
 - [ ] Entity matching in Cypher retrieval that tolerates name variants
 - [ ] Baselines on the same questions: text-chunk RAG, plain-triple GraphRAG, [HyperGraphRAG](https://github.com/LHRLAB/HyperGraphRAG)
@@ -69,6 +69,18 @@ GraphRAG testing showed that many answers failed because a relation was never ex
 2. **Correction pass** — fix P-IDs, merge duplicate edges (taking into account edges that differ only in a qualifier, such as two `WHEN` values), unify entities, and remove unsupported edges.
 
 Compared with v4 on the same document, v6 connects a previously isolated node and adds the dates, genre and award nominations that v4 missed. Side-by-side graphs are in `results/graphs/` (e.g. `kg_compare.html`).
+
+### v7: stricter post-processing (December 2026)
+
+`Dataset/enrich_v7.py` keeps the v6 two-call design with lightly edited prompts and tightens what is accepted, and the whole train split is regenerated with it (Qwen on ELM):
+
+- a new triple whose head or tail cannot be found in the document is dropped (in v6, 55 of 2,641 new entities had no position in the text);
+- merging two vertices moves the removed vertex's mentions into the kept one as aliases and deletes it (v6 left 771 orphan vertices);
+- MISC demotion is skipped when the entity is used by more than one other triple;
+- entity names are matched against every mention, not just the first;
+- duplicate edges are merged in code only (v6's LLM `remove_labels` step never removed anything);
+- new triples no longer have to carry a qualifier, so qualifiers are not invented to satisfy the rule;
+- each document records the pipeline version and model under `meta`.
 
 ### Dataset versions
 
@@ -161,6 +173,7 @@ Example questions from this test: *"What was the worldwide sales figure for Maev
 Dataset/
   HypeRelDocRED/train/     current dataset versions (v4, v4_clean, v6) in Re-DocRED JSONL format + qualifiers
   enrich_v6.py             v6 enrichment pipeline (recall pass + correction pass)
+  enrich_v7.py             v7: v6 with stricter post-processing (current)
   llm_backend.py           LLM calls: Gemini or any OpenAI-compatible endpoint (e.g. ELM)
   compare_versions.py      compare two dataset files document by document
   postProcess.py           rule-based cleaning
@@ -202,7 +215,7 @@ pip install datasets google-genai openai pydantic python-dotenv pandas openpyxl 
 
 ### Using an OpenAI-compatible endpoint (e.g. Edinburgh ELM)
 
-The v6 pipeline (`Dataset/enrich_v6.py`) calls the LLM through `Dataset/llm_backend.py`, which supports Gemini (default) and any OpenAI-compatible API. Add to `.env`:
+The v6 and v7 pipelines (`Dataset/enrich_v6.py`, `Dataset/enrich_v7.py`) call the LLM through `Dataset/llm_backend.py`, which supports Gemini (default) and any OpenAI-compatible API. Add to `.env`:
 
 ```
 LLM_BACKEND=openai
@@ -211,14 +224,14 @@ OPENAI_API_KEY=...
 LLM_MODEL=...              # model name as the endpoint lists it
 ```
 
-Run a small sample first and compare it with the existing Gemini output. In VS Code, open Run and Debug and run **1. v6 샘플 추출 (Qwen, 20문서)** and then **2. Gemini v6 vs Qwen 샘플 비교** (defined in `.vscode/launch.json`). From a terminal:
+Run a small sample first and compare it with the existing Gemini output. In VS Code, open Run and Debug and run **1. v7 샘플 추출 (20문서)**, then **2. Gemini v6 vs v7 샘플 비교**, then **3. v7 전체 추출** (defined in `.vscode/launch.json`). From a terminal:
 
 ```bash
 
-python Dataset/enrich_v6.py --output Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl --start 0 --limit 20
+python Dataset/enrich_v7.py --output Dataset/HypeRelDocRED/train/train_enriched_v7_sample.jsonl --start 0 --limit 20
 python Dataset/compare_versions.py \
     --a Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl --a-name gemini \
-    --b Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl --b-name qwen
+    --b Dataset/HypeRelDocRED/train/train_enriched_v7_sample.jsonl --b-name v7
 ```
 
 `--start` / `--limit` select a slice of the input; re-running the same command resumes where the output file stopped. Without `--output`, a non-Gemini backend writes to `train_enriched_v6_<backend>.jsonl`, never to the Gemini file.

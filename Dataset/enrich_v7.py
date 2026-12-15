@@ -1,0 +1,596 @@
+"""v7 pipeline: v6 (recall pass + correction pass) with stricter post-processing.
+
+Changes from v6:
+- A new triple is dropped if its head or tail cannot be found in the document.
+- Merged vertices: the removed vertex's mentions move into the kept vertex and
+  the removed vertex is deleted (v6 left it in vertexSet as an orphan).
+- MISC demotion is skipped when the MISC entity is used by more than one other triple.
+- Entity names are matched against every mention, not only the first one.
+- Call 2 no longer asks the LLM for duplicate edges; duplicates are merged in code.
+- New triples are no longer required to carry a qualifier.
+- Each output document records the pipeline version and model in "meta".
+"""
+import argparse
+import os
+import json
+import time
+import re
+import difflib
+from pydantic import BaseModel, Field
+from typing import List, Literal
+
+from llm_backend import llm_call, BACKEND, SLEEP_BETWEEN_DOCS
+
+
+RELATION_MAP = {
+    "P571": "founded in", "P112": "founded by", "P159": "headquarters", "P127": "owned by",
+    "P749": "parent org", "P355": "subsidiary", "P155": "preceded by", "P156": "followed by",
+    "P1365": "replaces", "P1366": "replaced by", "P1416": "affiliation", "P452": "industry",
+    "P7888": "merged into", "P121": "operated", "P569": "date of birth", "P570": "date of death",
+    "P19": "place of birth", "P20": "place of death", "P106": "occupation", "P108": "employer",
+    "P69": "educated at", "P26": "spouse", "P22": "father", "P25": "mother", "P17": "country",
+    "P131": "located in", "P36": "capital", "P47": "shares border", "P1992": "proximate points",
+    "P585": "point in time", "P577": "publication date", "P50": "author", "P57": "director",
+    "P175": "performer", "P166": "award received", "P1411": "nominated for",
+    "P1056": "service provided", "P1444": "destination point", "P3608": "regulated by",
+    "P6": "head of government", "P27": "country of citizenship", "P30": "continent",
+    "P31": "instance of", "P35": "head of state", "P37": "official language",
+    "P39": "position held", "P40": "child", "P54": "member of sports team",
+    "P58": "screenwriter", "P86": "composer", "P102": "member of political party",
+    "P118": "league", "P123": "publisher", "P136": "genre", "P137": "operator",
+    "P140": "religion", "P150": "contains administrative territorial entity",
+    "P161": "cast member", "P162": "producer", "P170": "creator",
+    "P171": "parent taxon", "P172": "ethnic group", "P176": "manufacturer",
+    "P178": "developer", "P179": "series", "P194": "legislative body",
+    "P205": "basin country", "P206": "located in or next to body of water",
+    "P241": "military branch", "P264": "record label", "P272": "production company",
+    "P276": "location", "P279": "subclass of", "P361": "part of",
+    "P364": "original language", "P400": "platform", "P403": "mouth of the watercourse",
+    "P449": "original network", "P463": "member of", "P488": "chair",
+    "P495": "country of origin", "P527": "has part", "P551": "residence",
+    "P576": "dissolved or abolished date", "P580": "start time", "P582": "end time",
+    "P607": "conflict", "P674": "characters", "P676": "lyrics by",
+    "P706": "located on terrain feature", "P710": "participant",
+    "P737": "influenced by", "P740": "location of formation", "P800": "notable work",
+    "P807": "separated from", "P840": "narrative location", "P937": "work location",
+    "P1001": "legal jurisdiction", "P1198": "unemployment rate",
+    "P1336": "territory claimed by", "P1344": "participant in",
+    "P1376": "capital of", "P1412": "languages spoken or written",
+    "P1441": "present in work", "P3373": "sibling", "P190": "sister city"
+}
+
+VALID_QUALIFIER_TYPES = {"WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW"}
+
+MAX_DOC_FAILURES = 5  # consecutive failed LLM calls on one document before the run stops
+
+# ── 스키마: LLM Call 1 (누락 추가 + MISC 처리) ───────────────────────────────
+
+QualifierType = Literal["WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW"]
+EntityType    = Literal["ORG", "LOC", "PER", "TIME", "NUM", "EVENT", "MISC"]
+
+class Qualifier(BaseModel):
+    qualifier: QualifierType
+    qualifier_value: str = Field(description="Contextual detail (within 7 words)")
+
+class NewLabel(BaseModel):
+    h: str = Field(description="Exact head entity text from the document")
+    h_type: EntityType
+    r: str  = Field(description="Wikidata P-ID from the relation menu")
+    t: str  = Field(description="Exact tail entity text from the document")
+    t_type: EntityType
+    qualifiers: List[Qualifier] = Field(default_factory=list)
+
+class MiscDemotion(BaseModel):
+    misc_entity: str  = Field(description="MISC entity name to demote")
+    attach_to_h: str  = Field(description="Head entity of the triple to attach qualifier to")
+    attach_to_r: str  = Field(description="P-ID of the triple to attach qualifier to")
+    attach_to_t: str  = Field(description="Tail entity of the triple to attach qualifier to")
+    qualifier: Qualifier
+
+class MiscRetype(BaseModel):
+    misc_entity: str = Field(description="MISC entity name to retype")
+    new_type: Literal["EVENT", "ORG", "LOC", "PER", "TIME", "NUM"]
+    reason: str      = Field(description="One sentence reason")
+
+class Call1Result(BaseModel):
+    new_labels:     List[NewLabel]     = Field(default_factory=list)
+    misc_demotions: List[MiscDemotion] = Field(default_factory=list)
+    misc_retypes:   List[MiscRetype]   = Field(default_factory=list)
+
+# ── 스키마: LLM Call 2 (교정 패스) ───────────────────────────────────────────
+
+class CorrectedLabel(BaseModel):
+    h: str     = Field(description="Exact head entity name from existing triples (for matching)")
+    r: str     = Field(description="Original P-ID (for matching)")
+    t: str     = Field(description="Exact tail entity name from existing triples (for matching)")
+    new_r: str = Field(description="Corrected P-ID. Same as r if no change needed.")
+    qualifiers: List[Qualifier] = Field(description="Corrected full qualifier list for this edge")
+
+class MergeVertex(BaseModel):
+    keep:   str = Field(description="Entity name to keep")
+    remove: str = Field(description="Entity name to remove and merge into keep")
+
+class Call2Result(BaseModel):
+    corrected_labels: List[CorrectedLabel] = Field(default_factory=list)
+    merge_vertices:   List[MergeVertex]    = Field(default_factory=list)
+
+# ── 유틸 ─────────────────────────────────────────────────────────────────────
+
+def flatten_document(sents: list) -> str:
+    return " ".join([" ".join(sent) for sent in sents])
+
+def format_triples(vertex_set: list, labels: list) -> str:
+    lines = []
+    for lbl in labels:
+        h_name = vertex_set[lbl["h"]][0]["name"]
+        h_type = vertex_set[lbl["h"]][0]["type"]
+        t_name = vertex_set[lbl["t"]][0]["name"]
+        t_type = vertex_set[lbl["t"]][0]["type"]
+        r_desc = RELATION_MAP.get(lbl["r"], lbl["r"])
+        qs     = lbl.get("qualifiers", [])
+        q_str  = ", ".join(f"{q['qualifier']}: {q['qualifier_value']}" for q in qs) or "none"
+        lines.append(
+            f"  ({h_name} [{h_type}]) --[{lbl['r']}: {r_desc}]--> ({t_name} [{t_type}]) | qualifiers: [{q_str}]"
+        )
+    return "\n".join(lines)
+
+def get_misc_entities(vertex_set: list, labels: list) -> list[dict]:
+    misc_list, seen = [], set()
+    for lbl in labels:
+        for role, idx in [("h", lbl["h"]), ("t", lbl["t"])]:
+            entity = vertex_set[idx][0]
+            if entity["type"] == "MISC" and entity["name"] not in seen:
+                seen.add(entity["name"])
+                h_name = vertex_set[lbl["h"]][0]["name"]
+                t_name = vertex_set[lbl["t"]][0]["name"]
+                misc_list.append({
+                    "name":   entity["name"],
+                    "role":   role,
+                    "triple": f"({h_name}, {lbl['r']}, {t_name})"
+                })
+    return misc_list
+
+def build_name_index(vertex_set: list) -> dict:
+    """Lower-cased name -> vertex index. First mentions win over later mentions."""
+    idx = {}
+    for i, vg in enumerate(vertex_set):
+        idx.setdefault(vg[0]["name"].strip().lower(), i)
+    for i, vg in enumerate(vertex_set):
+        for m in vg[1:]:
+            idx.setdefault(m["name"].strip().lower(), i)
+    return idx
+
+def drop_vertices(vertex_set: list, labels: list, drop: set) -> tuple[list, list]:
+    """Delete vertices in `drop` that no label uses, and renumber label h/t."""
+    used = {l["h"] for l in labels} | {l["t"] for l in labels}
+    drop = {i for i in drop if i not in used}
+    if not drop:
+        return vertex_set, labels
+    new_idx, kept = {}, []
+    for i, vg in enumerate(vertex_set):
+        if i not in drop:
+            new_idx[i] = len(kept)
+            kept.append(vg)
+    for l in labels:
+        l["h"], l["t"] = new_idx[l["h"]], new_idx[l["t"]]
+    return kept, labels
+
+def clean_text(text: str) -> str:
+    return re.sub(r'[^a-zA-Z0-9\s]', '', text).lower().strip()
+
+def find_pos(sents: list, target: str) -> dict:
+    target_tokens = target.lower().split()
+    target_len    = len(target_tokens)
+    for si, sent in enumerate(sents):
+        lower = [t.lower() for t in sent]
+        for i in range(len(lower) - target_len + 1):
+            if lower[i:i+target_len] == target_tokens:
+                return {"sent_id": si, "pos": [i, i + target_len]}
+    target_clean = clean_text(target)
+    best = {"sent_id": -1, "pos": [-1, -1], "score": 0.0}
+    for si, sent in enumerate(sents):
+        for ws in [target_len - 1, target_len, target_len + 1]:
+            if ws <= 0:
+                continue
+            for i in range(len(sent) - ws + 1):
+                w   = " ".join(clean_text(t) for t in sent[i:i+ws]).strip()
+                scr = difflib.SequenceMatcher(None, target_clean, w).ratio()
+                if scr > best["score"]:
+                    best = {"sent_id": si, "pos": [i, i + ws], "score": scr}
+    return best if best["score"] >= 0.80 else {"sent_id": -1, "pos": [-1, -1]}
+
+def normalize_qualifiers(qualifiers: list) -> list:
+    """qualifier 타입 대소문자 정규화 + 유효하지 않은 타입 필터링"""
+    result = []
+    for q in qualifiers:
+        q_type = q.get("qualifier", "").upper()
+        if q_type in VALID_QUALIFIER_TYPES:
+            result.append({"qualifier": q_type, "qualifier_value": q["qualifier_value"]})
+    return result
+
+# ── 후처리: Call 1 결과 적용 ─────────────────────────────────────────────────
+
+def apply_call1(sample: dict, result: Call1Result) -> tuple[dict, dict]:
+    vertex_set = [list(g) for g in sample["vertexSet"]]
+    labels     = [dict(l) for l in sample["labels"]]
+    stats      = {"added": 0, "ungrounded": 0, "demoted": 0, "retyped": 0}
+
+    name_to_idx = build_name_index(vertex_set)
+
+    def locate(name: str):
+        """Existing vertex index, a new grounded mention dict, or None if not in the text."""
+        key = name.strip().lower()
+        if key in name_to_idx:
+            return name_to_idx[key]
+        loc = find_pos(sample["sents"], name)
+        if loc["sent_id"] == -1:
+            return None
+        return {"sent_id": loc["sent_id"], "pos": loc["pos"]}
+
+    def get_or_create(name: str, etype: str, found) -> int:
+        if isinstance(found, int):
+            return found
+        key = name.strip().lower()
+        if key in name_to_idx:  # created earlier in this loop
+            return name_to_idx[key]
+        vertex_set.append([{"name": name.strip(), "type": etype, **found}])
+        name_to_idx[key] = len(vertex_set) - 1
+        return name_to_idx[key]
+
+    # 1. 누락 관계 추가
+    existing_keys = {(l["h"], l["r"], l["t"]) for l in labels}
+    for nl in result.new_labels:
+        if nl.r not in RELATION_MAP:
+            continue
+        h_found, t_found = locate(nl.h), locate(nl.t)
+        if h_found is None or t_found is None:
+            stats["ungrounded"] += 1
+            continue
+        h_idx = get_or_create(nl.h, nl.h_type, h_found)
+        t_idx = get_or_create(nl.t, nl.t_type, t_found)
+        key   = (h_idx, nl.r, t_idx)
+        if key in existing_keys or h_idx == t_idx:
+            continue
+        h_sent = vertex_set[h_idx][0]["sent_id"]
+        t_sent = vertex_set[t_idx][0]["sent_id"]
+        ev     = sorted({s for s in [h_sent, t_sent] if s != -1})
+        labels.append({
+            "h": h_idx, "r": nl.r, "t": t_idx,
+            "evidence": ev,
+            "qualifiers": normalize_qualifiers([q.model_dump() for q in nl.qualifiers])
+        })
+        existing_keys.add(key)
+        stats["added"] += 1
+
+    # 2. MISC → qualifier 강등
+    demoted_vertices = set()
+    for dm in result.misc_demotions:
+        h_key = dm.attach_to_h.strip().lower()
+        t_key = dm.attach_to_t.strip().lower()
+        if h_key not in name_to_idx or t_key not in name_to_idx:
+            continue
+        h_idx = name_to_idx[h_key]
+        t_idx = name_to_idx[t_key]
+        misc_idx = name_to_idx.get(dm.misc_entity.strip().lower())
+        if misc_idx is not None:
+            # Only demote an entity that describes a single relation: deleting it
+            # must not remove more than one other triple.
+            others = [l for l in labels
+                      if (l["h"] == misc_idx or l["t"] == misc_idx)
+                      and not (l["h"] == h_idx and l["r"] == dm.attach_to_r and l["t"] == t_idx)]
+            if len(others) > 1:
+                continue
+        for lbl in labels:
+            if lbl["h"] == h_idx and lbl["r"] == dm.attach_to_r and lbl["t"] == t_idx:
+                new_q  = dm.qualifier.model_dump()
+                new_q["qualifier"] = new_q["qualifier"].upper()
+                if new_q["qualifier"] not in VALID_QUALIFIER_TYPES:
+                    break
+                seen_q = {(q["qualifier"], q["qualifier_value"])
+                          for q in lbl.get("qualifiers", [])}
+                if (new_q["qualifier"], new_q["qualifier_value"]) not in seen_q:
+                    lbl.setdefault("qualifiers", []).append(new_q)
+                if misc_idx is not None:
+                    demoted_vertices.add(misc_idx)
+                    labels[:] = [
+                        l for l in labels
+                        if not (l["h"] == misc_idx or l["t"] == misc_idx)
+                        or (l["h"] == h_idx and l["r"] == dm.attach_to_r and l["t"] == t_idx)
+                    ]
+                stats["demoted"] += 1
+                break
+
+    # 3. MISC → 타입 재분류
+    for rt in result.misc_retypes:
+        key = rt.misc_entity.strip().lower()
+        if key in name_to_idx:
+            vertex_set[name_to_idx[key]][0]["type"] = rt.new_type
+            stats["retyped"] += 1
+
+    vertex_set, labels = drop_vertices(vertex_set, labels, demoted_vertices)
+    sample = dict(sample)
+    sample["vertexSet"] = vertex_set
+    sample["labels"]    = labels
+    return sample, stats
+
+# ── 후처리: Call 2 결과 적용 ─────────────────────────────────────────────────
+
+def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
+    vertex_set = [list(g) for g in sample["vertexSet"]]
+    labels     = [dict(l) for l in sample["labels"]]
+    stats      = {"merged": 0, "deduped": 0, "r_changed": 0, "q_changed": 0}
+
+    name_to_idx = build_name_index(vertex_set)
+
+    # 1. 버텍스 병합
+    remap = {}
+
+    def resolve(idx):
+        while idx in remap:
+            idx = remap[idx]
+        return idx
+
+    for mv in result.merge_vertices:
+        keep_key   = mv.keep.strip().lower()
+        remove_key = mv.remove.strip().lower()
+        if keep_key in name_to_idx and remove_key in name_to_idx:
+            keep_idx, remove_idx = name_to_idx[keep_key], name_to_idx[remove_key]
+            if keep_idx == remove_idx or resolve(keep_idx) == remove_idx or remove_idx in remap:
+                continue  # same vertex, a cycle, or already merged elsewhere
+            remap[remove_idx] = keep_idx
+            stats["merged"] += 1
+
+    for lbl in labels:
+        lbl["h"] = resolve(lbl["h"])
+        lbl["t"] = resolve(lbl["t"])
+
+    # Move the merged-away vertex's mentions into the kept vertex (aliases).
+    for removed in remap:
+        keep = resolve(removed)
+        if keep == removed:
+            continue
+        seen_m = {(m["sent_id"], tuple(m["pos"])) for m in vertex_set[keep]}
+        for m in vertex_set[removed]:
+            if (m["sent_id"], tuple(m["pos"])) not in seen_m:
+                vertex_set[keep].append(m)
+                seen_m.add((m["sent_id"], tuple(m["pos"])))
+
+    # 3. 엣지 교정 + qualifier 정규화
+    correction_map = {}
+    for cl in result.corrected_labels:
+        h_key = cl.h.strip().lower()
+        t_key = cl.t.strip().lower()
+        if h_key in name_to_idx and t_key in name_to_idx:
+            h_idx = resolve(name_to_idx[h_key])
+            t_idx = resolve(name_to_idx[t_key])
+            correction_map[(h_idx, cl.r, t_idx)] = cl
+
+    for lbl in labels:
+        # qualifier 정규화 (전체 적용)
+        lbl["qualifiers"] = normalize_qualifiers(lbl.get("qualifiers", []))
+        # 교정 적용
+        key = (lbl["h"], lbl["r"], lbl["t"])
+        if key in correction_map:
+            cl = correction_map[key]
+            if cl.new_r != lbl["r"] and cl.new_r in RELATION_MAP:
+                lbl["r"] = cl.new_r
+                stats["r_changed"] += 1
+            old_q = lbl.get("qualifiers", [])
+            new_q = normalize_qualifiers([q.model_dump() for q in cl.qualifiers])
+            if old_q != new_q:
+                lbl["qualifiers"] = new_q
+                stats["q_changed"] += 1
+
+    # 4. 셀프 루프 제거
+    labels = [l for l in labels if l["h"] != l["t"]]
+
+    # 5. 최종 중복 병합 (버텍스 병합 후 생긴 중복)
+    seen, deduped = {}, []
+    for lbl in labels:
+        key = (lbl["h"], lbl["r"], lbl["t"])
+        if key not in seen:
+            seen[key] = len(deduped)
+            deduped.append(lbl)
+        else:
+            existing = deduped[seen[key]]
+            seen_q   = {(q["qualifier"], q["qualifier_value"])
+                        for q in existing.get("qualifiers", [])}
+            for q in lbl.get("qualifiers", []):
+                qk = (q["qualifier"], q["qualifier_value"])
+                if qk not in seen_q:
+                    existing.setdefault("qualifiers", []).append(q)
+                    seen_q.add(qk)
+            stats["deduped"] += 1
+
+    vertex_set, deduped = drop_vertices(vertex_set, deduped, set(remap))
+    sample = dict(sample)
+    sample["vertexSet"] = vertex_set
+    sample["labels"]    = deduped
+    return sample, stats
+
+# ── 프롬프트 빌더 ─────────────────────────────────────────────────────────────
+
+def build_call1_prompt(doc_text: str, doc_title: str,
+                       existing_triples_str: str, misc_entities: list[dict]) -> str:
+    relation_menu = "\n".join(f"  - {pid}: {desc}" for pid, desc in RELATION_MAP.items())
+    misc_str = "\n".join(
+        f"  - \"{m['name']}\" (appears as {m['role']} in {m['triple']})"
+        for m in misc_entities
+    ) or "  (none)"
+
+    return f"""
+You are a Knowledge Graph auditor performing two tasks on the document below.
+
+════════════════════════════════════════════
+TASK A — ADD MISSING RELATIONS
+════════════════════════════════════════════
+[EXISTING TRIPLES]
+{existing_triples_str}
+
+Rules for new_labels:
+- Only add if the relation is explicitly stated in the text.
+- Do NOT re-extract or rephrase existing triples.
+- Do NOT add generic located-in / instance-of chains unless they carry
+  meaningful new information beyond what is already captured.
+- Add qualifiers (5W1H) only for context the text actually states, using the
+  document's own words where possible. Leave qualifiers empty rather than invent one.
+- h and t MUST be exact entity names from the text (≤5 words unless proper noun).
+- r MUST be a P-ID from the relation menu below.
+- Entity types: ORG / LOC / PER / TIME / NUM / EVENT / MISC
+
+════════════════════════════════════════════
+TASK B — HANDLE MISC ENTITIES
+════════════════════════════════════════════
+[MISC ENTITIES]
+{misc_str}
+
+For each MISC entity, choose EXACTLY ONE action:
+
+① DEMOTE TO QUALIFIER (misc_demotions)
+   → Only if the entity solely describes one specific relation and does not
+     appear independently elsewhere in the document.
+   → 5W1H types: WHO / WHAT / WHEN / WHERE / WHY / HOW
+   → Specify which triple absorbs it (attach_to_h, attach_to_r, attach_to_t).
+
+② RETYPE (misc_retypes)
+   → If clearly belongs to: EVENT / ORG / LOC / PER / TIME / NUM
+   → Provide a one-sentence reason.
+
+③ KEEP AS MISC — simply omit from both lists.
+
+════════════════════════════════════════════
+RELATION MENU
+════════════════════════════════════════════
+{relation_menu}
+
+[Document Title]: {doc_title}
+[Document]
+{doc_text}
+"""
+
+def build_call2_prompt(doc_text: str, doc_title: str,
+                       existing_triples_str: str) -> str:
+    relation_menu = "\n".join(f"  - {pid}: {desc}" for pid, desc in RELATION_MAP.items())
+
+    return f"""
+You are a Knowledge Graph editor performing a CORRECTION pass.
+Fix errors in the existing triples. Only return triples that need correction.
+
+[EXISTING TRIPLES]
+{existing_triples_str}
+
+[WHAT TO FIX]
+
+1. WRONG P-ID:
+   - Replace with the correct one from the menu if semantically wrong.
+
+2. DUPLICATE VERTICES:
+   - If two vertices refer to the same real-world entity → merge_vertices.
+   - keep: more complete/official name. remove: shorter/less precise.
+   - Do NOT merge genuinely different entities (e.g. different time periods).
+
+3. QUALIFIER CORRECTION:
+   - Fix wrong 5W1H types (WHO/WHAT/WHEN/WHERE/WHY/HOW — uppercase only).
+   - Remove qualifiers that restate the relation or are too vague.
+   - qualifier_value MUST be within 7 words, using the document's own words where possible.
+   - Same-type qualifiers: merge if same info, keep both if genuinely different.
+
+4. DO NOT add new triples or change correct triples.
+   If nothing needs correction, return empty lists.
+
+[RELATION MENU]
+{relation_menu}
+
+[Document Title]: {doc_title}
+[Document]
+{doc_text}
+"""
+
+# ── 메인 ─────────────────────────────────────────────────────────────────────
+
+def process(input_file: str, output_file: str, start: int = 0, limit: int | None = None):
+    with open(input_file, "r", encoding="utf-8") as f:
+        documents = [json.loads(line) for line in f]
+    end = len(documents) if limit is None else min(len(documents), start + limit)
+    documents = documents[:end]
+
+    os.makedirs(os.path.dirname(output_file), exist_ok=True)
+    done = (sum(1 for _ in open(output_file, encoding="utf-8"))
+            if os.path.exists(output_file) else 0)
+    start_idx = start + done
+    print(f"🚀 backend={BACKEND} | {start_idx}번 문서부터 {len(documents)}번까지")
+
+    totals = {"added": 0, "ungrounded": 0, "demoted": 0, "retyped": 0,
+              "merged": 0, "deduped": 0, "r_changed": 0, "q_changed": 0}
+    meta = {"pipeline": "v7", "backend": BACKEND, "model": os.getenv("LLM_MODEL", "")}
+
+    for i in range(start_idx, len(documents)):
+        sample = documents[i]
+        doc_text = flatten_document(sample["sents"])
+
+        failures = 0
+        while True:
+            if failures >= MAX_DOC_FAILURES:
+                # Stop instead of retrying forever (e.g. wrong key or model name).
+                # Nothing was written for this document, so re-running resumes here.
+                raise SystemExit(f"\n🛑 '{sample['title']}' 문서에서 {failures}번 연속 실패해서 중단합니다. "
+                                 "위의 에러 메시지를 확인하세요. 다시 실행하면 이 문서부터 이어집니다.")
+            print(f"[{i+1}/{len(documents)}] '{sample['title']}'", end=" ", flush=True)
+
+            # ── LLM Call 1: 누락 추가 + MISC 처리 ──
+            c1_prompt = build_call1_prompt(
+                doc_text, sample["title"],
+                format_triples(sample["vertexSet"], sample["labels"]),
+                get_misc_entities(sample["vertexSet"], sample["labels"])
+            )
+            result1 = llm_call(c1_prompt, Call1Result)
+            if result1 is None:
+                failures += 1
+                print("❌ Call1 실패 - 10초 후 재시도...")
+                time.sleep(10)
+                continue
+
+            sample_after_c1, stats1 = apply_call1(sample, result1)
+            print(f"[C1 추가:{stats1['added']} 근거없음:{stats1['ungrounded']} 강등:{stats1['demoted']} 재분류:{stats1['retyped']}]", end=" ", flush=True)
+
+            # ── LLM Call 2: 교정 패스 ──
+            c2_prompt = build_call2_prompt(
+                doc_text, sample["title"],
+                format_triples(sample_after_c1["vertexSet"], sample_after_c1["labels"])
+            )
+            result2 = llm_call(c2_prompt, Call2Result)
+            if result2 is None:
+                failures += 1
+                print("❌ Call2 실패 - 10초 후 재시도...")
+                time.sleep(10)
+                continue
+
+            final_sample, stats2 = apply_call2(sample_after_c1, result2)
+            print(f"[C2 병합:{stats2['merged']} 중복:{stats2['deduped']} P-ID:{stats2['r_changed']} Q:{stats2['q_changed']}] ✅")
+
+            for k in stats1:
+                totals[k] += stats1[k]
+            for k in stats2:
+                totals[k] += stats2[k]
+
+            final_sample["meta"] = meta
+            with open(output_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(final_sample, ensure_ascii=False) + "\n")
+
+            time.sleep(SLEEP_BETWEEN_DOCS)
+            break
+
+    print(f"\n✅ 완료: {len(documents)}개 문서")
+    print(f"   [Call 1] 관계 추가: {totals['added']} | 근거 없음(버림): {totals['ungrounded']} | MISC 강등: {totals['demoted']} | 재분류: {totals['retyped']}")
+    print(f"   [Call 2] 병합: {totals['merged']} | 중복 병합: {totals['deduped']} | P-ID 교정: {totals['r_changed']} | Q 교정: {totals['q_changed']}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="v7 pipeline: recall pass + correction pass, stricter post-processing")
+    parser.add_argument("--input",  default="./Dataset/HypeRelDocRED/train/train_enriched_v4_clean.jsonl")
+    parser.add_argument("--output", default="./Dataset/HypeRelDocRED/train/train_enriched_v7.jsonl")
+    parser.add_argument("--start", type=int, default=0,
+                        help="index of the first input document (the output file is resumed from here)")
+    parser.add_argument("--limit", type=int, default=None, help="process at most this many documents")
+    args = parser.parse_args()
+    process(args.input, args.output, args.start, args.limit)
