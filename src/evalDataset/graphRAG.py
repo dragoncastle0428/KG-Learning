@@ -381,6 +381,6 @@ if __name__ == "__main__":
 
     if results:
         df = pd.DataFrame(results)
-        filename = f"graphrag_eval_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        filename = f"results/eval/graphrag_eval_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
         df.to_excel(filename, index=False)
         print(f"\n✅ 완료! 결과 저장: {filename}")

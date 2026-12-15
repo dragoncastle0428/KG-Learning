@@ -1,14 +1,13 @@
+import argparse
 import os
 import json
 import time
 import re
 import difflib
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from dotenv import load_dotenv
-from google.genai import Client
-from google.genai import types
 from pydantic import BaseModel, Field
-from typing import List, Literal, Optional
+from typing import List, Literal
+
+from llm_backend import llm_call, BACKEND, SLEEP_BETWEEN_DOCS
 
 RELATION_MAP = {
     "P571": "founded in", "P112": "founded by", "P159": "headquarters", "P127": "owned by",
@@ -48,14 +47,6 @@ RELATION_MAP = {
 }
 
 VALID_QUALIFIER_TYPES = {"WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW"}
-
-load_dotenv()
-API_KEYS = [os.getenv(f"GEMINI_API_KEY{i}") for i in range(1, 41) if os.getenv(f"GEMINI_API_KEY{i}")]
-current_key_idx = 0
-
-def get_current_client():
-    global current_key_idx
-    return Client(api_key=API_KEYS[current_key_idx])
 
 # ── 스키마: LLM Call 1 (누락 추가 + MISC 처리) ───────────────────────────────
 
@@ -382,59 +373,6 @@ def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
     sample["labels"]    = deduped
     return sample, stats
 
-# ── LLM 호출 공통 래퍼 ────────────────────────────────────────────────────────
-
-def llm_call(prompt: str, schema, timeout: int = 120) -> Optional[object]:
-    global current_key_idx
-    max_retries = len(API_KEYS)
-    attempts    = 0
-
-    while attempts < max_retries:
-        try:
-            client = get_current_client()
-
-            def _call():
-                return client.models.generate_content(
-                    model="models/gemini-2.5-flash",
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=schema,
-                        temperature=0,
-                        thinking_config=types.ThinkingConfig(thinking_budget=0),
-                    ),
-                )
-
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(_call)
-                try:
-                    response = future.result(timeout=timeout)
-                except FuturesTimeoutError:
-                    print(f"\n  ⏱️ [타임아웃 {timeout}s] 다음 키로 전환...")
-                    current_key_idx = (current_key_idx + 1) % len(API_KEYS)
-                    attempts += 1
-                    continue
-
-            return response.parsed
-
-        except Exception as e:
-            err = str(e).lower()
-            if any(x in err for x in ["429", "quota", "403", "exhausted"]):
-                print(f"\n  ⚠️ [키 {current_key_idx+1} 한도 초과] 다음 키로 전환... ({e})")
-                current_key_idx = (current_key_idx + 1) % len(API_KEYS)
-                attempts += 1
-                time.sleep(2)
-            elif any(x in err for x in ["503", "unavailable", "overloaded"]):
-                print(f"\n  🚧 [503] 5초 대기 후 재시도. ({e})")
-                attempts += 1
-                time.sleep(5)
-            else:
-                print(f"\n  ⚠️ [처리 불가능한 에러] 스킵: {e}")
-                return None
-
-    print("\n  ❌ 모든 API 키 소진.")
-    return None
-
 # ── 프롬프트 빌더 ─────────────────────────────────────────────────────────────
 
 def build_call1_prompt(doc_text: str, doc_title: str,
@@ -538,14 +476,17 @@ Fix errors in the existing triples. Only return triples that need correction.
 
 # ── 메인 ─────────────────────────────────────────────────────────────────────
 
-def process(input_file: str, output_file: str):
+def process(input_file: str, output_file: str, start: int = 0, limit: int | None = None):
     with open(input_file, "r", encoding="utf-8") as f:
         documents = [json.loads(line) for line in f]
+    end = len(documents) if limit is None else min(len(documents), start + limit)
+    documents = documents[:end]
 
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
-    start_idx = (sum(1 for _ in open(output_file, encoding="utf-8"))
-                 if os.path.exists(output_file) else 0)
-    print(f"🚀 {start_idx}번 문서부터 시작 (총 {len(documents)}개)")
+    done = (sum(1 for _ in open(output_file, encoding="utf-8"))
+            if os.path.exists(output_file) else 0)
+    start_idx = start + done
+    print(f"🚀 backend={BACKEND} | {start_idx}번 문서부터 {len(documents)}번까지")
 
     totals = {"added": 0, "demoted": 0, "retyped": 0,
               "merged": 0, "removed": 0, "r_changed": 0, "q_changed": 0}
@@ -594,7 +535,7 @@ def process(input_file: str, output_file: str):
             with open(output_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(final_sample, ensure_ascii=False) + "\n")
 
-            time.sleep(4.5)
+            time.sleep(SLEEP_BETWEEN_DOCS)
             break
 
     print(f"\n✅ 완료: {len(documents)}개 문서")
@@ -603,6 +544,11 @@ def process(input_file: str, output_file: str):
 
 
 if __name__ == "__main__":
-    INPUT_FILE  = "./Dataset/HypeRelDocRED/train/train_enriched_v4_clean.jsonl"
-    OUTPUT_FILE = "./Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl"
-    process(INPUT_FILE, OUTPUT_FILE)
+    parser = argparse.ArgumentParser(description="v6 pipeline: recall pass + correction pass")
+    parser.add_argument("--input",  default="./Dataset/HypeRelDocRED/train/train_enriched_v4_clean.jsonl")
+    parser.add_argument("--output", default="./Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl")
+    parser.add_argument("--start", type=int, default=0,
+                        help="index of the first input document (the output file is resumed from here)")
+    parser.add_argument("--limit", type=int, default=None, help="process at most this many documents")
+    args = parser.parse_args()
+    process(args.input, args.output, args.start, args.limit)
