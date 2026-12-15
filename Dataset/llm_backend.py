@@ -9,9 +9,9 @@ For an OpenAI-compatible endpoint set:
   OPENAI_BASE_URL   base URL of the endpoint (for ELM, the URL from the ELM API key page)
   OPENAI_API_KEY    API key
   LLM_MODEL         model name as the endpoint lists it (e.g. a Qwen model on ELM)
-  LLM_THINKING      1 to let reasoning models (Qwen3.5) think before answering.
-                    Default 0: thinking off, matching the Gemini run (thinking_budget=0)
-  LLM_TIMEOUT       seconds per call (default 120)
+  LLM_THINKING      0 to switch off thinking in reasoning models (Qwen3.5).
+                    Default 1: thinking on (slower, usually better extraction)
+  LLM_TIMEOUT       seconds per call (default 300, thinking can take a while)
 
 Both backends return a parsed Pydantic object, or None if the call failed.
 """
@@ -161,9 +161,9 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
     ]
     fmt_idx = 0
 
-    # Qwen3.5 on vLLM/SGLang thinks by default; this switches it off per request.
+    # Qwen3.5 on vLLM/SGLang thinks by default; LLM_THINKING=0 switches it off.
     extra_body = None
-    if os.getenv("LLM_THINKING", "0") != "1":
+    if os.getenv("LLM_THINKING", "1") == "0":
         extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
 
     for attempt in range(1, max_retries + 1):
@@ -204,7 +204,7 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
 # ── Public entry point ───────────────────────────────────────────────────────
 
 def llm_call(prompt: str, schema: Type[BaseModel],
-             timeout: int = int(os.getenv("LLM_TIMEOUT", "120"))) -> Optional[BaseModel]:
+             timeout: int = int(os.getenv("LLM_TIMEOUT", "300"))) -> Optional[BaseModel]:
     if BACKEND == "gemini":
         return _gemini_call(prompt, schema, timeout)
     if BACKEND == "openai":
