@@ -625,6 +625,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
               "merged": 0, "deduped": 0, "r_changed": 0, "q_changed": 0}
     meta = {"pipeline": "v7", "backend": BACKEND, "model": os.getenv("LLM_MODEL", "")}
 
+    run_t0, run_done = time.time(), 0
     for i in range(start_idx, len(documents)):
         sample = documents[i]
         doc_text = flatten_document(sample["sents"])
@@ -635,6 +636,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
             sample, stats0 = merge_gold(sample, gold[sample["title"]])
 
         failures = 0
+        doc_t0 = time.time()
         while True:
             if failures >= MAX_DOC_FAILURES:
                 # Stop instead of retrying forever (e.g. wrong key or model name).
@@ -672,7 +674,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
                 continue
 
             final_sample, stats2 = apply_call2(sample_after_c1, result2)
-            print(f"[C2 병합:{stats2['merged']} 중복:{stats2['deduped']} P-ID:{stats2['r_changed']} Q:{stats2['q_changed']}] ✅")
+            print(f"[C2 병합:{stats2['merged']} 중복:{stats2['deduped']} P-ID:{stats2['r_changed']} Q:{stats2['q_changed']}] ✅ {time.time() - doc_t0:.0f}초")
 
             for k in stats0:
                 totals[k] += stats0[k]
@@ -684,6 +686,12 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
             final_sample["meta"] = meta
             with open(output_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(final_sample, ensure_ascii=False) + "\n")
+
+            run_done += 1
+            avg = (time.time() - run_t0) / run_done
+            left = len(documents) - i - 1
+            if left:
+                print(f"   ⏳ 문서당 평균 {avg:.0f}초 · 남은 {left}개 예상 {avg * left / 3600:.1f}시간")
 
             time.sleep(SLEEP_BETWEEN_DOCS)
             break
