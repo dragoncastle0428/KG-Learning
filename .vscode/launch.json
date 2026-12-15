@@ -4,6 +4,15 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "0. ELM 연결 테스트",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/Dataset/llm_ping.py",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
       "name": "1. v7 샘플 추출 (20문서)",
       "type": "debugpy",
       "request": "launch",
