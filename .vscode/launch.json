@@ -1,33 +1,45 @@
 {
   // Run and Debug 패널(Ctrl+Shift+D)에서 실행할 설정을 고른 뒤 ▶ 버튼을 누르면 된다.
-  // 모든 설정은 저장소 루트에서 .env 를 읽어 실행된다.
+  // 모든 설정은 저장소 루트에서 .env 를 읽어 실행된다. 중간에 멈춰도 다시 누르면 이어서 진행된다.
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "1. v6 샘플 추출 (Qwen, 20문서)",
+      "name": "1. v7 샘플 추출 (20문서)",
       "type": "debugpy",
       "request": "launch",
-      "program": "${workspaceFolder}/Dataset/enrich_v6.py",
+      "program": "${workspaceFolder}/Dataset/enrich_v7.py",
       "cwd": "${workspaceFolder}",
       "envFile": "${workspaceFolder}/.env",
       "console": "integratedTerminal",
       "args": [
         "--start", "0",
         "--limit", "20",
-        "--output", "./Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl"
+        "--output", "./Dataset/HypeRelDocRED/train/train_enriched_v7_sample.jsonl"
       ]
     },
     {
-      "name": "2. Gemini v6 vs Qwen 샘플 비교",
+      "name": "2. Gemini v6 vs v7 샘플 비교",
       "type": "debugpy",
       "request": "launch",
       "program": "${workspaceFolder}/Dataset/compare_versions.py",
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
       "args": [
-        "--a", "./Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl", "--a-name", "gemini",
-        "--b", "./Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl", "--b-name", "qwen",
+        "--a", "./Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl", "--a-name", "gemini_v6",
+        "--b", "./Dataset/HypeRelDocRED/train/train_enriched_v7_sample.jsonl", "--b-name", "v7",
         "--per-doc"
+      ]
+    },
+    {
+      "name": "3. v7 전체 추출 (train 2,970문서)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/Dataset/enrich_v7.py",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "args": [
+        "--output", "./Dataset/HypeRelDocRED/train/train_enriched_v7.jsonl"
       ]
     }
   ]
