@@ -48,6 +48,8 @@ RELATION_MAP = {
 
 VALID_QUALIFIER_TYPES = {"WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW"}
 
+MAX_DOC_FAILURES = 5  # consecutive failed LLM calls on one document before the run stops
+
 # ── 스키마: LLM Call 1 (누락 추가 + MISC 처리) ───────────────────────────────
 
 QualifierType = Literal["WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW"]
@@ -495,7 +497,13 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
         sample = documents[i]
         doc_text = flatten_document(sample["sents"])
 
+        failures = 0
         while True:
+            if failures >= MAX_DOC_FAILURES:
+                # Stop instead of retrying forever (e.g. wrong key or model name).
+                # Nothing was written for this document, so re-running resumes here.
+                raise SystemExit(f"\n🛑 '{sample['title']}' 문서에서 {failures}번 연속 실패해서 중단합니다. "
+                                 "위의 에러 메시지를 확인하세요. 다시 실행하면 이 문서부터 이어집니다.")
             print(f"[{i+1}/{len(documents)}] '{sample['title']}'", end=" ", flush=True)
 
             # ── LLM Call 1: 누락 추가 + MISC 처리 ──
@@ -506,6 +514,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
             )
             result1 = llm_call(c1_prompt, Call1Result)
             if result1 is None:
+                failures += 1
                 print("❌ Call1 실패 - 10초 후 재시도...")
                 time.sleep(10)
                 continue
@@ -520,6 +529,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
             )
             result2 = llm_call(c2_prompt, Call2Result)
             if result2 is None:
+                failures += 1
                 print("❌ Call2 실패 - 10초 후 재시도...")
                 time.sleep(10)
                 continue
