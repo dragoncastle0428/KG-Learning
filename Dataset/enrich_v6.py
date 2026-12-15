@@ -546,9 +546,15 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="v6 pipeline: recall pass + correction pass")
     parser.add_argument("--input",  default="./Dataset/HypeRelDocRED/train/train_enriched_v4_clean.jsonl")
-    parser.add_argument("--output", default="./Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl")
+    parser.add_argument("--output", default=None,
+                        help="output file (default: train_enriched_v6.jsonl for gemini, "
+                             "train_enriched_v6_<backend>.jsonl otherwise, so a new model never "
+                             "appends to the existing Gemini file)")
     parser.add_argument("--start", type=int, default=0,
                         help="index of the first input document (the output file is resumed from here)")
     parser.add_argument("--limit", type=int, default=None, help="process at most this many documents")
     args = parser.parse_args()
+    if args.output is None:
+        suffix = "" if BACKEND == "gemini" else f"_{BACKEND}"
+        args.output = f"./Dataset/HypeRelDocRED/train/train_enriched_v6{suffix}.jsonl"
     process(args.input, args.output, args.start, args.limit)

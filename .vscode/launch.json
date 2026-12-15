@@ -1,0 +1,34 @@
+{
+  // Run and Debug 패널(Ctrl+Shift+D)에서 실행할 설정을 고른 뒤 ▶ 버튼을 누르면 된다.
+  // 모든 설정은 저장소 루트에서 .env 를 읽어 실행된다.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "1. v6 샘플 추출 (Qwen, 20문서)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/Dataset/enrich_v6.py",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "args": [
+        "--start", "0",
+        "--limit", "20",
+        "--output", "./Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl"
+      ]
+    },
+    {
+      "name": "2. Gemini v6 vs Qwen 샘플 비교",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/Dataset/compare_versions.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "--a", "./Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl", "--a-name", "gemini",
+        "--b", "./Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl", "--b-name", "qwen",
+        "--per-doc"
+      ]
+    }
+  ]
+}
