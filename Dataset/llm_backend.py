@@ -12,6 +12,7 @@ For an OpenAI-compatible endpoint set:
   LLM_THINKING      0 to switch off thinking in reasoning models (Qwen3.5).
                     Default 1: thinking on (slower, usually better extraction)
   LLM_TIMEOUT       seconds per call (default 300, thinking can take a while)
+  LLM_VERBOSE       1 (default) prints time and token counts for each call
 
 Both backends return a parsed Pydantic object, or None if the call failed.
 """
@@ -107,6 +108,9 @@ def _get_openai_client():
         _openai_client = OpenAI(
             base_url=os.getenv("OPENAI_BASE_URL"),
             api_key=os.getenv("OPENAI_API_KEY"),
+            # The SDK retries timeouts twice on its own by default, which turned one
+            # timed-out call into 3 x LLM_TIMEOUT. Retries are handled below instead.
+            max_retries=0,
         )
     return _openai_client
 
@@ -168,6 +172,7 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
 
     for attempt in range(1, max_retries + 1):
         try:
+            t0 = time.time()
             response = client.chat.completions.create(
                 model=model,
                 messages=[{"role": "user", "content": prompt + schema_hint}],
@@ -176,6 +181,11 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
                 timeout=timeout,
                 extra_body=extra_body,
             )
+            if os.getenv("LLM_VERBOSE", "1") == "1":
+                u = response.usage
+                out_tok = getattr(u, "completion_tokens", "?") if u else "?"
+                in_tok = getattr(u, "prompt_tokens", "?") if u else "?"
+                print(f"({time.time() - t0:.0f}s, in {in_tok} / out {out_tok} tok)", end=" ", flush=True)
             return parse_response(response.choices[0].message.content or "", schema)
         except APITimeoutError:
             print(f"\n  ⏱️ [타임아웃 {timeout}s] 재시도 {attempt}/{max_retries}")
