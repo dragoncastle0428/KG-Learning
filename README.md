@@ -211,7 +211,7 @@ OPENAI_API_KEY=...
 LLM_MODEL=...              # model name as the endpoint lists it
 ```
 
-Run a small sample first and compare it with the existing Gemini output:
+Run a small sample first and compare it with the existing Gemini output. In VS Code, open Run and Debug and run **1. v6 샘플 추출 (Qwen, 20문서)** and then **2. Gemini v6 vs Qwen 샘플 비교** (defined in `.vscode/launch.json`). From a terminal:
 
 ```bash
 
@@ -221,7 +221,7 @@ python Dataset/compare_versions.py \
     --b Dataset/HypeRelDocRED/train/train_enriched_v6_qwen_sample.jsonl --b-name qwen
 ```
 
-`--start` / `--limit` select a slice of the input; re-running the same command resumes where the output file stopped.
+`--start` / `--limit` select a slice of the input; re-running the same command resumes where the output file stopped. Without `--output`, a non-Gemini backend writes to `train_enriched_v6_<backend>.jsonl`, never to the Gemini file.
 
 File paths are set as constants in each script; adjust them to the version you want to use.
 
