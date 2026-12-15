@@ -12,8 +12,11 @@ Changes from v6:
 - Re-DocRED gold triples are merged into every document before the LLM calls.
   Each label carries "source": "gold" (Re-DocRED only), "llm" (LLM only) or
   "both". Gold triples are protected: their P-ID is never changed, they are never
-  deleted by MISC demotion, and two gold entities are never merged. The
-  correction pass adds qualifiers to gold triples that have none.
+  deleted by MISC demotion, a gold entity is never merged away, and gold
+  triples are kept even if a merge would make them self-loops.
+- Call 3 (qualifier fill): triples still without qualifiers after Call 2
+  (mostly gold) are listed by number, and the LLM returns 5W1H context for the
+  ones the document gives context for.
 """
 import argparse
 import os
@@ -37,7 +40,7 @@ RELATION_MAP = {
     "P131": "located in", "P36": "capital", "P47": "shares border", "P1992": "proximate points",
     "P585": "point in time", "P577": "publication date", "P50": "author", "P57": "director",
     "P175": "performer", "P166": "award received", "P1411": "nominated for",
-    "P1056": "service provided", "P1444": "destination point", "P3608": "regulated by",
+    "P1056": "product or material produced", "P1444": "destination point", "P3608": "regulated by",
     "P6": "head of government", "P27": "country of citizenship", "P30": "continent",
     "P31": "instance of", "P35": "head of state", "P37": "official language",
     "P39": "position held", "P40": "child", "P54": "member of sports team",
@@ -118,6 +121,15 @@ class MergeVertex(BaseModel):
 class Call2Result(BaseModel):
     corrected_labels: List[CorrectedLabel] = Field(default_factory=list)
     merge_vertices:   List[MergeVertex]    = Field(default_factory=list)
+
+# ── 스키마: LLM Call 3 (qualifier 채우기) ──────────────────────────────────
+
+class QualifierFill(BaseModel):
+    id: int = Field(description="Triple number from the list")
+    qualifiers: List[Qualifier] = Field(description="5W1H context for this triple stated in the document")
+
+class Call3Result(BaseModel):
+    fills: List[QualifierFill] = Field(default_factory=list)
 
 # ── 유틸 ─────────────────────────────────────────────────────────────────────
 
@@ -420,8 +432,13 @@ def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
             keep_idx, remove_idx = name_to_idx[keep_key], name_to_idx[remove_key]
             if keep_idx == remove_idx or resolve(keep_idx) == remove_idx or remove_idx in remap:
                 continue  # same vertex, a cycle, or already merged elsewhere
-            if remove_idx in gold_v and resolve(keep_idx) in gold_v:
-                continue  # Re-DocRED keeps these apart: do not merge two gold entities
+            if remove_idx in gold_v:
+                if resolve(keep_idx) in gold_v:
+                    continue  # Re-DocRED keeps these apart: do not merge two gold entities
+                # keep the gold vertex and merge the LLM-only one into it
+                keep_idx, remove_idx = remove_idx, resolve(keep_idx)
+                if remove_idx in remap or resolve(keep_idx) == remove_idx:
+                    continue
             remap[remove_idx] = keep_idx
             stats["merged"] += 1
 
@@ -467,7 +484,7 @@ def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
                 stats["q_changed"] += 1
 
     # 4. 셀프 루프 제거
-    labels = [l for l in labels if l["h"] != l["t"]]
+    labels = [l for l in labels if l["h"] != l["t"] or is_gold(l)]
 
     # 5. 최종 중복 병합 (버텍스 병합 후 생긴 중복)
     seen, deduped = {}, []
@@ -495,6 +512,57 @@ def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
     sample["vertexSet"] = vertex_set
     sample["labels"]    = deduped
     return sample, stats
+
+# ── Call 3: qualifier가 없는 트리플에 qualifier 채우기 ─────────────────────
+
+def triples_without_qualifiers(labels: list) -> list[int]:
+    return [i for i, l in enumerate(labels) if not l.get("qualifiers")]
+
+def apply_call3(sample: dict, ids: list[int], result: Call3Result) -> tuple[dict, dict]:
+    labels = [dict(l) for l in sample["labels"]]
+    stats  = {"q_filled": 0}
+    allowed = set(ids)
+    for fill in result.fills:
+        if fill.id in allowed and not labels[fill.id].get("qualifiers"):
+            qs = normalize_qualifiers([q.model_dump() for q in fill.qualifiers])
+            if qs:
+                labels[fill.id]["qualifiers"] = qs
+                stats["q_filled"] += 1
+    sample = dict(sample)
+    sample["labels"] = labels
+    return sample, stats
+
+def build_call3_prompt(doc_text: str, doc_title: str, vertex_set: list, labels: list, ids: list[int]) -> str:
+    lines = []
+    for i in ids:
+        l = labels[i]
+        lines.append(f"  [{i}] ({vertex_set[l['h']][0]['name']}) --[{RELATION_MAP.get(l['r'], l['r'])}]--> "
+                     f"({vertex_set[l['t']][0]['name']})")
+    triples = "\n".join(lines)
+    return f"""
+You are annotating context for knowledge-graph triples extracted from the document below.
+
+For each numbered triple, decide whether the document states extra context for THAT fact:
+  WHEN  - time or date of the fact
+  WHERE - place where it happened (if not already the head or tail)
+  WHO   - other person or organisation involved
+  WHAT  - what exactly, in what role or capacity
+  WHY   - reason or purpose
+  HOW   - manner or means
+
+Rules:
+- Only use information the document states about this specific fact. Do not infer or invent.
+- qualifier_value: at most 7 words, copied from the document where possible.
+- Do not repeat the head or tail entity as a qualifier value.
+- Return an entry only for triples that get at least one qualifier. Most triples may get none.
+
+[TRIPLES]
+{{triples}}
+
+[Document Title]: {{doc_title}}
+[Document]
+{{doc_text}}
+""".replace("{triples}", triples).replace("{doc_title}", doc_title).replace("{doc_text}", doc_text)
 
 # ── 프롬프트 빌더 ─────────────────────────────────────────────────────────────
 
@@ -586,12 +654,7 @@ only their qualifiers.
    - qualifier_value MUST be within 7 words, using the document's own words where possible.
    - Same-type qualifiers: merge if same info, keep both if genuinely different.
 
-4. MISSING QUALIFIERS:
-   - For a triple with "qualifiers: [none]", return it with qualifiers if the
-     document states context for that fact (when, where, why, how, in what role...).
-   - Leave it out if the document gives no such context. Do not invent qualifiers.
-
-5. DO NOT add new triples or change correct triples.
+4. DO NOT add new triples or change correct triples.
    If nothing needs correction, return empty lists.
 
 [RELATION MENU]
@@ -622,7 +685,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
     print(f"🚀 backend={BACKEND} | {start_idx}번 문서부터 {len(documents)}번까지")
 
     totals = {"gold": 0, "gold_matched": 0, "added": 0, "ungrounded": 0, "demoted": 0, "retyped": 0,
-              "merged": 0, "deduped": 0, "r_changed": 0, "q_changed": 0}
+              "merged": 0, "deduped": 0, "r_changed": 0, "q_changed": 0, "q_filled": 0}
     meta = {"pipeline": "v7", "backend": BACKEND, "model": os.getenv("LLM_MODEL", "")}
 
     run_t0, run_done = time.time(), 0
@@ -673,8 +736,24 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
                 time.sleep(10)
                 continue
 
-            final_sample, stats2 = apply_call2(sample_after_c1, result2)
-            print(f"[C2 병합:{stats2['merged']} 중복:{stats2['deduped']} P-ID:{stats2['r_changed']} Q:{stats2['q_changed']}] ✅ {time.time() - doc_t0:.0f}초")
+            sample_after_c2, stats2 = apply_call2(sample_after_c1, result2)
+            print(f"[C2 병합:{stats2['merged']} 중복:{stats2['deduped']} P-ID:{stats2['r_changed']} Q:{stats2['q_changed']}]", end=" ", flush=True)
+
+            # ── LLM Call 3: qualifier가 없는 트리플에 qualifier 채우기 ──
+            ids = triples_without_qualifiers(sample_after_c2["labels"])
+            stats3 = {"q_filled": 0}
+            final_sample = sample_after_c2
+            if ids:
+                result3 = llm_call(build_call3_prompt(
+                    doc_text, sample["title"], sample_after_c2["vertexSet"],
+                    sample_after_c2["labels"], ids), Call3Result)
+                if result3 is None:
+                    failures += 1
+                    print("❌ Call3 실패 - 10초 후 재시도...")
+                    time.sleep(10)
+                    continue
+                final_sample, stats3 = apply_call3(sample_after_c2, ids, result3)
+            print(f"[C3 채움:{stats3['q_filled']}/{len(ids)}] ✅ {time.time() - doc_t0:.0f}초")
 
             for k in stats0:
                 totals[k] += stats0[k]
@@ -682,6 +761,8 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
                 totals[k] += stats1[k]
             for k in stats2:
                 totals[k] += stats2[k]
+            for k in stats3:
+                totals[k] += stats3[k]
 
             final_sample["meta"] = meta
             with open(output_file, "a", encoding="utf-8") as f:
@@ -700,6 +781,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
     print(f"   [정답 병합] Re-DocRED 트리플: {totals['gold']} | LLM 트리플과 일치: {totals['gold_matched']}")
     print(f"   [Call 1] 관계 추가: {totals['added']} | 근거 없음(버림): {totals['ungrounded']} | MISC 강등: {totals['demoted']} | 재분류: {totals['retyped']}")
     print(f"   [Call 2] 병합: {totals['merged']} | 중복 병합: {totals['deduped']} | P-ID 교정: {totals['r_changed']} | Q 교정: {totals['q_changed']}")
+    print(f"   [Call 3] qualifier 채움: {totals['q_filled']}")
 
 
 if __name__ == "__main__":
