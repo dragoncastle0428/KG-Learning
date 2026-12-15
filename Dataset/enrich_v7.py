@@ -9,6 +9,11 @@ Changes from v6:
 - Call 2 no longer asks the LLM for duplicate edges; duplicates are merged in code.
 - New triples are no longer required to carry a qualifier.
 - Each output document records the pipeline version and model in "meta".
+- Re-DocRED gold triples are merged into every document before the LLM calls.
+  Each label carries "source": "gold" (Re-DocRED only), "llm" (LLM only) or
+  "both". Gold triples are protected: their P-ID is never changed, they are never
+  deleted by MISC demotion, and two gold entities are never merged. The
+  correction pass adds qualifiers to gold triples that have none.
 """
 import argparse
 import os
@@ -129,8 +134,9 @@ def format_triples(vertex_set: list, labels: list) -> str:
         r_desc = RELATION_MAP.get(lbl["r"], lbl["r"])
         qs     = lbl.get("qualifiers", [])
         q_str  = ", ".join(f"{q['qualifier']}: {q['qualifier_value']}" for q in qs) or "none"
+        gold   = " [gold]" if is_gold(lbl) else ""
         lines.append(
-            f"  ({h_name} [{h_type}]) --[{lbl['r']}: {r_desc}]--> ({t_name} [{t_type}]) | qualifiers: [{q_str}]"
+            f"  ({h_name} [{h_type}]) --[{lbl['r']}: {r_desc}]--> ({t_name} [{t_type}]) | qualifiers: [{q_str}]{gold}"
         )
     return "\n".join(lines)
 
@@ -149,6 +155,81 @@ def get_misc_entities(vertex_set: list, labels: list) -> list[dict]:
                     "triple": f"({h_name}, {lbl['r']}, {t_name})"
                 })
     return misc_list
+
+def is_gold(lbl: dict) -> bool:
+    return lbl.get("source") in ("gold", "both")
+
+def gold_vertices(labels: list) -> set:
+    return {i for l in labels if is_gold(l) for i in (l["h"], l["t"])}
+
+def _mention(m: dict) -> dict:
+    return {"name": m["name"], "type": m["type"], "sent_id": m["sent_id"], "pos": list(m["pos"])}
+
+def merge_gold(sample: dict, gold: dict) -> tuple[dict, dict]:
+    """Add Re-DocRED gold triples to an LLM-extracted document.
+
+    Gold entities are matched to existing vertices by an overlapping mention span
+    or the same normalised name ("the" and punctuation ignored); unmatched ones are appended. A gold triple that already
+    exists becomes source "both"; otherwise it is added as source "gold".
+    """
+    vertex_set = [list(g) for g in sample["vertexSet"]]
+    labels     = [dict(l, source=l.get("source", "llm")) for l in sample["labels"]]
+    stats      = {"gold": len(gold["labels"]), "gold_matched": 0}
+
+    def norm(name: str) -> str:
+        name = re.sub(r"[^a-z0-9 ]", "", name.lower())
+        return re.sub(r"^the ", "", " ".join(name.split()))
+
+    by_name, spans = {}, []
+    for i, vg in enumerate(vertex_set):
+        for m in vg:
+            by_name.setdefault(norm(m["name"]), i)
+            if m.get("sent_id", -1) != -1:
+                spans.append((m["sent_id"], m["pos"][0], m["pos"][1], i))
+
+    def by_overlap(m: dict):
+        for sid, a, b, i in spans:
+            if sid == m["sent_id"] and a < m["pos"][1] and m["pos"][0] < b:
+                return i
+        return None
+
+    gmap, claimed = {}, set()
+    for gi, gvg in enumerate(gold["vertexSet"]):
+        target = None
+        for m in gvg:
+            for cand in (by_overlap(m), by_name.get(norm(m["name"]))):
+                if cand is not None and cand not in claimed:
+                    target = cand
+                    break
+            if target is not None:
+                break
+        if target is None:  # new vertex with the gold mentions
+            vertex_set.append([_mention(m) for m in gvg])
+            target = len(vertex_set) - 1
+        else:               # existing vertex: add gold mentions as aliases
+            seen = {(m.get("sent_id"), tuple(m.get("pos", []))) for m in vertex_set[target]}
+            for m in gvg:
+                if (m["sent_id"], tuple(m["pos"])) not in seen:
+                    vertex_set[target].append(_mention(m))
+        claimed.add(target)
+        gmap[gi] = target
+
+    index = {(l["h"], l["r"], l["t"]): l for l in labels}
+    for gl in gold["labels"]:
+        key = (gmap[gl["h"]], gl["r"], gmap[gl["t"]])
+        if key in index:
+            index[key]["source"] = "both"
+            stats["gold_matched"] += 1
+        else:
+            new = {"h": key[0], "r": key[1], "t": key[2],
+                   "evidence": list(gl.get("evidence", [])), "qualifiers": [], "source": "gold"}
+            labels.append(new)
+            index[key] = new
+
+    sample = dict(sample)
+    sample["vertexSet"] = vertex_set
+    sample["labels"]    = labels
+    return sample, stats
 
 def build_name_index(vertex_set: list) -> dict:
     """Lower-cased name -> vertex index. First mentions win over later mentions."""
@@ -257,7 +338,8 @@ def apply_call1(sample: dict, result: Call1Result) -> tuple[dict, dict]:
         labels.append({
             "h": h_idx, "r": nl.r, "t": t_idx,
             "evidence": ev,
-            "qualifiers": normalize_qualifiers([q.model_dump() for q in nl.qualifiers])
+            "qualifiers": normalize_qualifiers([q.model_dump() for q in nl.qualifiers]),
+            "source": "llm",
         })
         existing_keys.add(key)
         stats["added"] += 1
@@ -278,8 +360,8 @@ def apply_call1(sample: dict, result: Call1Result) -> tuple[dict, dict]:
             others = [l for l in labels
                       if (l["h"] == misc_idx or l["t"] == misc_idx)
                       and not (l["h"] == h_idx and l["r"] == dm.attach_to_r and l["t"] == t_idx)]
-            if len(others) > 1:
-                continue
+            if len(others) > 1 or any(is_gold(l) for l in others):
+                continue  # never delete a gold triple
         for lbl in labels:
             if lbl["h"] == h_idx and lbl["r"] == dm.attach_to_r and lbl["t"] == t_idx:
                 new_q  = dm.qualifier.model_dump()
@@ -321,6 +403,7 @@ def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
     stats      = {"merged": 0, "deduped": 0, "r_changed": 0, "q_changed": 0}
 
     name_to_idx = build_name_index(vertex_set)
+    gold_v      = gold_vertices(labels)
 
     # 1. 버텍스 병합
     remap = {}
@@ -337,6 +420,8 @@ def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
             keep_idx, remove_idx = name_to_idx[keep_key], name_to_idx[remove_key]
             if keep_idx == remove_idx or resolve(keep_idx) == remove_idx or remove_idx in remap:
                 continue  # same vertex, a cycle, or already merged elsewhere
+            if remove_idx in gold_v and resolve(keep_idx) in gold_v:
+                continue  # Re-DocRED keeps these apart: do not merge two gold entities
             remap[remove_idx] = keep_idx
             stats["merged"] += 1
 
@@ -372,7 +457,7 @@ def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
         key = (lbl["h"], lbl["r"], lbl["t"])
         if key in correction_map:
             cl = correction_map[key]
-            if cl.new_r != lbl["r"] and cl.new_r in RELATION_MAP:
+            if cl.new_r != lbl["r"] and cl.new_r in RELATION_MAP and not is_gold(lbl):
                 lbl["r"] = cl.new_r
                 stats["r_changed"] += 1
             old_q = lbl.get("qualifiers", [])
@@ -393,6 +478,9 @@ def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
             deduped.append(lbl)
         else:
             existing = deduped[seen[key]]
+            if {existing.get("source"), lbl.get("source")} >= {"gold", "llm"} or "both" in (existing.get("source"), lbl.get("source")):
+                existing["source"] = "both"
+            existing["evidence"] = sorted(set(existing.get("evidence", [])) | set(lbl.get("evidence", [])))
             seen_q   = {(q["qualifier"], q["qualifier_value"])
                         for q in existing.get("qualifiers", [])}
             for q in lbl.get("qualifiers", []):
@@ -424,7 +512,7 @@ You are a Knowledge Graph auditor performing two tasks on the document below.
 ════════════════════════════════════════════
 TASK A — ADD MISSING RELATIONS
 ════════════════════════════════════════════
-[EXISTING TRIPLES]
+[EXISTING TRIPLES]  (triples marked [gold] are human-annotated)
 {existing_triples_str}
 
 Rules for new_labels:
@@ -481,8 +569,11 @@ Fix errors in the existing triples. Only return triples that need correction.
 
 [WHAT TO FIX]
 
+Triples marked [gold] are human-annotated (Re-DocRED): never change their P-ID,
+only their qualifiers.
+
 1. WRONG P-ID:
-   - Replace with the correct one from the menu if semantically wrong.
+   - Replace with the correct one from the menu if semantically wrong (not for [gold]).
 
 2. DUPLICATE VERTICES:
    - If two vertices refer to the same real-world entity → merge_vertices.
@@ -495,7 +586,12 @@ Fix errors in the existing triples. Only return triples that need correction.
    - qualifier_value MUST be within 7 words, using the document's own words where possible.
    - Same-type qualifiers: merge if same info, keep both if genuinely different.
 
-4. DO NOT add new triples or change correct triples.
+4. MISSING QUALIFIERS:
+   - For a triple with "qualifiers: [none]", return it with qualifiers if the
+     document states context for that fact (when, where, why, how, in what role...).
+   - Leave it out if the document gives no such context. Do not invent qualifiers.
+
+5. DO NOT add new triples or change correct triples.
    If nothing needs correction, return empty lists.
 
 [RELATION MENU]
@@ -508,9 +604,14 @@ Fix errors in the existing triples. Only return triples that need correction.
 
 # ── 메인 ─────────────────────────────────────────────────────────────────────
 
-def process(input_file: str, output_file: str, start: int = 0, limit: int | None = None):
+def process(input_file: str, output_file: str, start: int = 0, limit: int | None = None,
+            gold_file: str | None = None):
     with open(input_file, "r", encoding="utf-8") as f:
         documents = [json.loads(line) for line in f]
+    gold = {}
+    if gold_file:
+        with open(gold_file, encoding="utf-8") as f:
+            gold = {d["title"]: d for d in json.load(f)}
     end = len(documents) if limit is None else min(len(documents), start + limit)
     documents = documents[:end]
 
@@ -520,13 +621,18 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
     start_idx = start + done
     print(f"🚀 backend={BACKEND} | {start_idx}번 문서부터 {len(documents)}번까지")
 
-    totals = {"added": 0, "ungrounded": 0, "demoted": 0, "retyped": 0,
+    totals = {"gold": 0, "gold_matched": 0, "added": 0, "ungrounded": 0, "demoted": 0, "retyped": 0,
               "merged": 0, "deduped": 0, "r_changed": 0, "q_changed": 0}
     meta = {"pipeline": "v7", "backend": BACKEND, "model": os.getenv("LLM_MODEL", "")}
 
     for i in range(start_idx, len(documents)):
         sample = documents[i]
         doc_text = flatten_document(sample["sents"])
+        stats0 = {"gold": 0, "gold_matched": 0}
+        if gold:
+            if sample["title"] not in gold:
+                raise SystemExit(f"🛑 Re-DocRED에 '{sample['title']}' 문서가 없습니다.")
+            sample, stats0 = merge_gold(sample, gold[sample["title"]])
 
         failures = 0
         while True:
@@ -535,7 +641,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
                 # Nothing was written for this document, so re-running resumes here.
                 raise SystemExit(f"\n🛑 '{sample['title']}' 문서에서 {failures}번 연속 실패해서 중단합니다. "
                                  "위의 에러 메시지를 확인하세요. 다시 실행하면 이 문서부터 이어집니다.")
-            print(f"[{i+1}/{len(documents)}] '{sample['title']}'", end=" ", flush=True)
+            print(f"[{i+1}/{len(documents)}] '{sample['title']}' [정답:{stats0['gold']} 일치:{stats0['gold_matched']}]", end=" ", flush=True)
 
             # ── LLM Call 1: 누락 추가 + MISC 처리 ──
             c1_prompt = build_call1_prompt(
@@ -568,6 +674,8 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
             final_sample, stats2 = apply_call2(sample_after_c1, result2)
             print(f"[C2 병합:{stats2['merged']} 중복:{stats2['deduped']} P-ID:{stats2['r_changed']} Q:{stats2['q_changed']}] ✅")
 
+            for k in stats0:
+                totals[k] += stats0[k]
             for k in stats1:
                 totals[k] += stats1[k]
             for k in stats2:
@@ -581,6 +689,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
             break
 
     print(f"\n✅ 완료: {len(documents)}개 문서")
+    print(f"   [정답 병합] Re-DocRED 트리플: {totals['gold']} | LLM 트리플과 일치: {totals['gold_matched']}")
     print(f"   [Call 1] 관계 추가: {totals['added']} | 근거 없음(버림): {totals['ungrounded']} | MISC 강등: {totals['demoted']} | 재분류: {totals['retyped']}")
     print(f"   [Call 2] 병합: {totals['merged']} | 중복 병합: {totals['deduped']} | P-ID 교정: {totals['r_changed']} | Q 교정: {totals['q_changed']}")
 
@@ -589,8 +698,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="v7 pipeline: recall pass + correction pass, stricter post-processing")
     parser.add_argument("--input",  default="./Dataset/HypeRelDocRED/train/train_enriched_v4_clean.jsonl")
     parser.add_argument("--output", default="./Dataset/HypeRelDocRED/train/train_enriched_v7.jsonl")
+    parser.add_argument("--gold", default="./Dataset/Re-DocRED/train_revised.json",
+                        help="Re-DocRED file whose triples are merged in (empty string to skip)")
     parser.add_argument("--start", type=int, default=0,
                         help="index of the first input document (the output file is resumed from here)")
     parser.add_argument("--limit", type=int, default=None, help="process at most this many documents")
     args = parser.parse_args()
-    process(args.input, args.output, args.start, args.limit)
+    process(args.input, args.output, args.start, args.limit, args.gold or None)

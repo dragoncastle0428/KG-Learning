@@ -80,7 +80,10 @@ Compared with v4 on the same document, v6 connects a previously isolated node an
 - entity names are matched against every mention, not just the first;
 - duplicate edges are merged in code only (v6's LLM `remove_labels` step never removed anything);
 - new triples no longer have to carry a qualifier, so qualifiers are not invented to satisfy the rule;
-- each document records the pipeline version and model under `meta`.
+- each document records the pipeline version and model under `meta`;
+- **Re-DocRED gold triples are merged in.** v2–v4 re-extracted each document from scratch rather than annotating the existing labels, so v6 kept only about 10% of the Re-DocRED triples for its documents (and 82% of v6 triples are not in Re-DocRED). v7 merges every Re-DocRED triple (`Dataset/Re-DocRED/train_revised.json`, MIT) into the document before the LLM calls. Each label has `source`: `gold` (Re-DocRED only), `llm` (LLM only) or `both`. Gold triples keep their P-ID, are never deleted by MISC demotion, and two gold entities are never merged; the correction pass adds qualifiers to gold triples where the text gives context.
+
+With gold triples merged in, the plain-triple baseline for the GraphRAG comparison should be the same v7 graph with qualifiers removed, so that qualifiers are the only difference.
 
 ### Dataset versions
 
@@ -173,7 +176,8 @@ Example questions from this test: *"What was the worldwide sales figure for Maev
 Dataset/
   HypeRelDocRED/train/     current dataset versions (v4, v4_clean, v6) in Re-DocRED JSONL format + qualifiers
   enrich_v6.py             v6 enrichment pipeline (recall pass + correction pass)
-  enrich_v7.py             v7: v6 with stricter post-processing (current)
+  enrich_v7.py             v7: v6 with stricter post-processing + Re-DocRED gold merged in (current)
+  Re-DocRED/               Re-DocRED train split (gold triples merged by v7)
   llm_backend.py           LLM calls: Gemini or any OpenAI-compatible endpoint (e.g. ELM)
   compare_versions.py      compare two dataset files document by document
   postProcess.py           rule-based cleaning
@@ -224,14 +228,14 @@ OPENAI_API_KEY=...
 LLM_MODEL=...              # model name as the endpoint lists it
 ```
 
-Run a small sample first and compare it with the existing Gemini output. In VS Code, open Run and Debug and run **1. v7 샘플 추출 (20문서)**, then **2. Gemini v6 vs v7 샘플 비교**, then **3. v7 전체 추출** (defined in `.vscode/launch.json`). From a terminal:
+Run a small sample first and compare it with the existing Gemini output. In VS Code, open Run and Debug and run **1. v7 샘플 추출 (20문서)**, then **2. Gemini v6 vs v7 샘플 비교 (LLM 추출 부분만)**, then **3. v7 전체 추출** (defined in `.vscode/launch.json`). From a terminal:
 
 ```bash
 
 python Dataset/enrich_v7.py --output Dataset/HypeRelDocRED/train/train_enriched_v7_sample.jsonl --start 0 --limit 20
 python Dataset/compare_versions.py \
     --a Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl --a-name gemini \
-    --b Dataset/HypeRelDocRED/train/train_enriched_v7_sample.jsonl --b-name v7
+    --b Dataset/HypeRelDocRED/train/train_enriched_v7_sample.jsonl --b-name v7_llm --b-sources llm,both
 ```
 
 `--start` / `--limit` select a slice of the input; re-running the same command resumes where the output file stopped. Without `--output`, a non-Gemini backend writes to `train_enriched_v6_<backend>.jsonl`, never to the Gemini file.

@@ -18,7 +18,7 @@
       ]
     },
     {
-      "name": "2. Gemini v6 vs v7 샘플 비교",
+      "name": "2. Gemini v6 vs v7 샘플 비교 (LLM 추출 부분만)",
       "type": "debugpy",
       "request": "launch",
       "program": "${workspaceFolder}/Dataset/compare_versions.py",
@@ -26,7 +26,8 @@
       "console": "integratedTerminal",
       "args": [
         "--a", "./Dataset/HypeRelDocRED/train/train_enriched_v6.jsonl", "--a-name", "gemini_v6",
-        "--b", "./Dataset/HypeRelDocRED/train/train_enriched_v7_sample.jsonl", "--b-name", "v7",
+        "--b", "./Dataset/HypeRelDocRED/train/train_enriched_v7_sample.jsonl", "--b-name", "v7_llm",
+        "--b-sources", "llm,both",
         "--per-doc"
       ]
     },

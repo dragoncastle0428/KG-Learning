@@ -18,7 +18,9 @@ from collections import Counter
 VALID_QUALIFIER_TYPES = {"WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW"}
 
 
-def load(path: str) -> dict:
+def load(path: str, sources: set | None = None) -> dict:
+    """Load a JSONL file keyed by title. With `sources`, keep only labels whose
+    "source" field (v7: gold / llm / both) is in the set."""
     docs = {}
     with open(path, encoding="utf-8") as f:
         for i, line in enumerate(f):
@@ -29,6 +31,8 @@ def load(path: str) -> dict:
             except json.JSONDecodeError:
                 print(f"[warn] {path}: line {i+1} is not JSON, skipped: {line.strip()[:40]!r}")
                 continue
+            if sources is not None:
+                d["labels"] = [l for l in d["labels"] if l.get("source", "llm") in sources]
             docs[d["title"]] = d
     return docs
 
@@ -83,9 +87,12 @@ def main():
     ap.add_argument("--a-name", default="A")
     ap.add_argument("--b-name", default="B")
     ap.add_argument("--per-doc", action="store_true", help="print a row per document")
+    ap.add_argument("--b-sources", default=None,
+                    help="comma list of label sources to keep in --b, e.g. llm,both (v7 files)")
     args = ap.parse_args()
 
-    A, B = load(args.a), load(args.b)
+    A = load(args.a)
+    B = load(args.b, set(args.b_sources.split(",")) if args.b_sources else None)
     titles = [t for t in B if t in A]
     if not titles:
         raise SystemExit("No documents in common (matched by title).")
