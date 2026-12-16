@@ -94,6 +94,32 @@
       "program": "${workspaceFolder}/QA/finalize_review.py",
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal"
+    },
+    {
+      "name": "E-1. RAG 답변 (text / triple / hyper / oracle, Qwen)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/eval_rag.py",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "E-2. judge 채점 (JUDGE_MODEL)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/judge.py",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "E-3. 점수 계산 (EM/F1/judge/유의성)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/score.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
     }
   ]
 }
