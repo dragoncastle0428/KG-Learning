@@ -108,6 +108,11 @@ def last_call_info() -> str:
     return getattr(_last_call, "info", "-")
 
 
+def list_models() -> list[str]:
+    """Model ids the OpenAI-compatible endpoint offers (for picking QA_GEN_MODEL / JUDGE_MODEL)."""
+    return sorted(m.id for m in _get_openai_client().models.list().data)
+
+
 _openai_client = None
 
 
@@ -154,11 +159,11 @@ def parse_response(text: str, schema: Type[BaseModel]) -> BaseModel:
 
 
 def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
-                 max_retries: int = 3) -> Optional[BaseModel]:
+                 max_retries: int = 3, model: Optional[str] = None) -> Optional[BaseModel]:
     from openai import APITimeoutError
 
     client = _get_openai_client()
-    model = os.getenv("LLM_MODEL")
+    model = model or os.getenv("LLM_MODEL")
     if not model:
         raise RuntimeError("LLM_BACKEND=openai but LLM_MODEL is not set")
 
@@ -176,13 +181,18 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
     fmt_idx = 0
 
     # Qwen3.5 on vLLM/SGLang thinks by default; LLM_THINKING=0 switches it off.
+    # These switches are vLLM/Qwen options; other models (OpenAI, Mistral) get none.
+    is_qwen = "qwen" in model.lower()
     extra_body = None
-    if os.getenv("LLM_THINKING", "1") == "0":
+    if is_qwen and os.getenv("LLM_THINKING", "1") == "0":
         extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
-    elif os.getenv("LLM_THINKING_BUDGET"):
+    elif is_qwen and os.getenv("LLM_THINKING_BUDGET"):
         # vLLM: cap the reasoning tokens. Only works if the server enables it;
         # otherwise it is ignored, so check the token counts with llm_ping.py.
         extra_body = {"thinking_token_budget": int(os.getenv("LLM_THINKING_BUDGET"))}
+
+    # Some OpenAI reasoning models reject temperature; it is dropped if the server says so.
+    sampling = {"temperature": 0}
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -190,10 +200,10 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
             response = client.chat.completions.create(
                 model=model,
                 messages=[{"role": "user", "content": prompt + schema_hint}],
-                temperature=0,
                 response_format=formats[fmt_idx],
                 timeout=timeout,
                 extra_body=extra_body,
+                **sampling,
             )
             u = response.usage
             _last_call.info = (f"{time.time() - t0:.0f}s, in {getattr(u, 'prompt_tokens', '?')} / "
@@ -205,6 +215,10 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
             print(f"\n  ⚠️ [JSON 파싱 실패] 재시도 {attempt}/{max_retries}: {str(e)[:200]}")
         except Exception as e:
             err = str(e).lower()
+            if "temperature" in err and sampling:
+                sampling = {}
+                print("\n  ℹ️ 이 모델은 temperature를 지원하지 않아 기본값으로 다시 보냅니다")
+                continue
             if "response_format" in err or "json_schema" in err or (
                     getattr(e, "status_code", None) == 400 and fmt_idx == 0):
                 if fmt_idx + 1 < len(formats):
@@ -226,9 +240,12 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
 # ── Public entry point ───────────────────────────────────────────────────────
 
 def llm_call(prompt: str, schema: Type[BaseModel],
-             timeout: int = int(os.getenv("LLM_TIMEOUT", "300"))) -> Optional[BaseModel]:
+             timeout: int = int(os.getenv("LLM_TIMEOUT", "300")),
+             model: Optional[str] = None) -> Optional[BaseModel]:
+    """model overrides LLM_MODEL for this call (openai backend only), e.g. a
+    different model for QA generation or judging."""
     if BACKEND == "gemini":
         return _gemini_call(prompt, schema, timeout)
     if BACKEND == "openai":
-        return _openai_call(prompt, schema, timeout)
+        return _openai_call(prompt, schema, timeout, model=model)
     raise ValueError(f"Unknown LLM_BACKEND: {BACKEND!r} (use 'gemini' or 'openai')")

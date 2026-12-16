@@ -191,6 +191,14 @@ Dataset/
   compare_versions.py      compare two dataset files document by document
   postProcess.py           rule-based cleaning
   loadingDataset.py        download Re-DocRED / HyperRED from Hugging Face, export to JSONL
+QA/                        independent QA set: questions written from the document text, not the graph
+  select_docs.py           pick QA / distractor documents (text features only)
+  generate_qa.py           generate candidate questions with a non-Qwen model (QA_GEN_MODEL)
+  build_review.py          automatic checks + review spreadsheets (QA and v7 qualifier precision)
+  finalize_review.py       final QA set and qualifier precision from the filled spreadsheets
+  eval_rag.py              retrieve + answer: text chunks / v7 triples / v7 triples + qualifiers / oracle
+  judge.py                 LLM judge from another model family (JUDGE_MODEL)
+  score.py                 EM, F1, judge accuracy, retrieval recall, C1 confusion, McNemar + bootstrap
 src/
   KGConstruction/          load original and hyper-relational graphs into Neo4j
   buildKG/                 render document graphs as HTML

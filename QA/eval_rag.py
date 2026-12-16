@@ -1,0 +1,232 @@
+"""Step 5: retrieve and answer every QA question with each system.
+
+Systems (only the retrieval units differ; retriever, budget, reader and prompt are shared):
+  text    3-sentence windows of the document text
+  triple  v7 triples as "head | relation | tail" (qualifiers removed)
+  hyper   the same v7 triples with their qualifiers appended
+  oracle  the question's evidence sentences (upper bound for the reader)
+
+Retrieval: every unit gets a dense (or BM25) similarity score to the question,
+plus a fixed bonus when it mentions an entity named in the question. Units are
+taken by score until the context budget (in words) is full. Each unit starts
+with its document title, for every system alike.
+
+The corpus is the QA documents plus the distractor documents from split.json.
+Reader calls go to LLM_MODEL (Qwen) one at a time. Answers are appended to
+results/eval/answers.jsonl, so a stopped run continues where it left off.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import time
+from collections import Counter
+
+from pydantic import BaseModel, Field
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "Dataset"))
+from enrich_v7 import RELATION_MAP  # noqa: E402
+from llm_backend import last_call_info, llm_call  # noqa: E402
+
+SYSTEMS = ["text", "triple", "hyper", "oracle"]
+
+
+class Answer(BaseModel):
+    answer: str = Field(description="Short answer, or 'unknown' if the context does not contain it")
+
+
+READER_PROMPT = """Answer the question using only the context below. Give a short answer
+(a name, date, place or short phrase), not a sentence. If the context does not
+contain the answer, answer "unknown".
+
+[Context]
+{context}
+
+[Question]
+{question}
+"""
+
+
+# ── Retrieval units ─────────────────────────────────────────────────────────
+
+def text_units(doc: dict, window: int = 3, stride: int = 2) -> list[str]:
+    sents = [" ".join(s) for s in doc["sents"]]
+    starts = range(0, max(len(sents) - window, 0) + 1, stride)
+    units = [" ".join(sents[i:i + window]) for i in starts]
+    if len(sents) > window and (len(sents) - window) % stride:
+        units.append(" ".join(sents[-window:]))
+    return units
+
+
+def fact_units(doc: dict, with_qualifiers: bool) -> list[str]:
+    vs = doc["vertexSet"]
+    seen, units = set(), []
+    for lbl in doc["labels"]:
+        base = f"{vs[lbl['h']][0]['name']} | {RELATION_MAP.get(lbl['r'], lbl['r'])} | {vs[lbl['t']][0]['name']}"
+        quals = lbl.get("qualifiers", []) if with_qualifiers else []
+        unit = base + ("".join(f" | {q['qualifier']}: {q['qualifier_value']}" for q in quals))
+        if unit not in seen:  # without qualifiers, edges that differed only by qualifier collapse
+            seen.add(unit)
+            units.append(unit)
+    return units
+
+
+def build_units(docs: dict) -> dict:
+    out = {s: [] for s in ("text", "triple", "hyper")}
+    for title, doc in docs.items():
+        for s, units in (("text", text_units(doc)), ("triple", fact_units(doc, False)),
+                         ("hyper", fact_units(doc, True))):
+            out[s] += [{"title": title, "text": f"[{title}] {u}"} for u in units]
+    return out
+
+
+# ── Scoring ──────────────────────────────────────────────────────────────────
+
+def tokens(text: str) -> list[str]:
+    return re.findall(r"[0-9a-z]+", text.lower())
+
+
+class BM25:
+    def __init__(self, texts: list[str], k1: float = 1.5, b: float = 0.75):
+        self.docs = [Counter(tokens(t)) for t in texts]
+        self.len = [sum(d.values()) for d in self.docs]
+        self.avg = sum(self.len) / max(len(self.len), 1)
+        df = Counter(w for d in self.docs for w in d)
+        n = len(self.docs)
+        self.idf = {w: math.log(1 + (n - c + 0.5) / (c + 0.5)) for w, c in df.items()}
+        self.k1, self.b = k1, b
+
+    def scores(self, query: str) -> list[float]:
+        q = set(tokens(query))
+        out = []
+        for d, ln in zip(self.docs, self.len):
+            s = 0.0
+            for w in q:
+                f = d.get(w)
+                if f:
+                    s += self.idf[w] * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * ln / self.avg))
+            out.append(s)
+        top = max(out) if out else 0
+        return [x / top if top else 0.0 for x in out]  # scale to 0..1 like cosine
+
+
+class Dense:
+    def __init__(self, texts: list[str], model_name: str):
+        from sentence_transformers import SentenceTransformer
+        self.model = SentenceTransformer(model_name)
+        self.emb = self.model.encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=True)
+
+    def scores(self, query: str) -> list[float]:
+        q = self.model.encode([query], normalize_embeddings=True)[0]
+        return (self.emb @ q).tolist()
+
+
+def question_entities(question: str, names: set) -> set:
+    q = " " + " ".join(tokens(question)) + " "
+    return {n for n in names if len(n) >= 4 and f" {n} " in q}
+
+
+def retrieve(question: str, units: list[dict], scores: list[float], q_entities: set,
+             budget: int, bonus: float) -> list[str]:
+    ranked = []
+    for u, s in zip(units, scores):
+        norm = " " + " ".join(tokens(u["text"])) + " "
+        if any(f" {e} " in norm for e in q_entities):
+            s += bonus
+        ranked.append((s, u["text"]))
+    ranked.sort(key=lambda x: -x[0])
+    out, used = [], 0
+    for _, text in ranked:
+        n = len(text.split())
+        if used + n > budget:
+            continue  # too long for what is left; a shorter unit may still fit
+        out.append(text)
+        used += n
+    return out
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+def load_jsonl(path: str) -> list[dict]:
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def main(args):
+    questions = load_jsonl(args.qa)
+    with open(args.split, encoding="utf-8") as f:
+        split = json.load(f)
+    corpus_titles = set(split["qa_docs"]) | set(split["distractor_docs"])
+    docs = {}
+    with open(args.v7, encoding="utf-8") as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if d["title"] in corpus_titles:
+                docs[d["title"]] = d
+    missing = {q["title"] for q in questions} - set(docs)
+    if missing:
+        raise SystemExit(f"🛑 v7 파일에 없는 QA 문서가 있습니다: {sorted(missing)[:5]}")
+
+    systems = [s for s in args.systems.split(",") if s]
+    units = build_units(docs)
+    print(f"📚 코퍼스 문서 {len(docs)}개 | 검색 단위: " +
+          ", ".join(f"{s} {len(units[s])}" for s in units) + f" | 검색기 {args.retriever}")
+    names = {" ".join(tokens(m["name"])) for d in docs.values() for ent in d["vertexSet"] for m in ent}
+
+    scorers = {}
+    for s in systems:
+        if s == "oracle":
+            continue
+        texts = [u["text"] for u in units[s]]
+        scorers[s] = Dense(texts, args.embed_model) if args.retriever == "dense" else BM25(texts)
+
+    done = set()
+    if os.path.exists(args.output):
+        done = {(r["qid"], r["system"]) for r in load_jsonl(args.output)}
+    todo = [(q, s) for q in questions for s in systems if (q["qid"], s) not in done]
+    print(f"🚀 리더 {os.getenv('LLM_MODEL')} | 질문 {len(questions)} × 시스템 {len(systems)} | 남은 호출 {len(todo)}")
+    os.makedirs(os.path.dirname(args.output), exist_ok=True)
+
+    t_run = time.time()
+    for k, (q, s) in enumerate(todo, 1):
+        if s == "oracle":
+            context = [f"[{q['title']}] {line.split('] ', 1)[-1]}" for line in q["evidence"].split("\n") if line]
+        else:
+            context = retrieve(q["question"], units[s], scorers[s].scores(q["question"]),
+                               question_entities(q["question"], names), args.budget, args.entity_bonus)
+        prompt = READER_PROMPT.format(context="\n".join(f"- {c}" for c in context), question=q["question"])
+        result = None
+        for attempt in range(1, 4):
+            result = llm_call(prompt, Answer)
+            if result is not None:
+                break
+            time.sleep(10)
+        if result is None:
+            raise SystemExit(f"🛑 {q['qid']} / {s} 에서 3번 연속 실패. 다시 실행하면 이어서 진행됩니다.")
+        rec = {"qid": q["qid"], "system": s, "prediction": result.answer, "context": context,
+               "retriever": args.retriever, "budget": args.budget, "reader": os.getenv("LLM_MODEL")}
+        with open(args.output, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        avg = (time.time() - t_run) / k
+        print(f"[{k}/{len(todo)}] {q['qid']} {s:6s} → {result.answer[:40]!r} ({last_call_info()}) "
+              f"⏳ 남은 시간 약 {avg * (len(todo) - k) / 60:.0f}분")
+    print(f"\n✅ 완료 → {args.output}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description="Retrieve + answer with text / triple / hyper / oracle")
+    p.add_argument("--qa", default="./QA/data/qa_v1.jsonl")
+    p.add_argument("--split", default="./QA/data/split.json")
+    p.add_argument("--v7", default="./Dataset/HypeRelDocRED/train/train_enriched_v7.jsonl")
+    p.add_argument("--output", default="./results/eval/answers.jsonl")
+    p.add_argument("--systems", default=",".join(SYSTEMS))
+    p.add_argument("--retriever", choices=["dense", "bm25"], default="dense")
+    p.add_argument("--embed-model", default="BAAI/bge-small-en-v1.5")
+    p.add_argument("--budget", type=int, default=600, help="context budget in words (about 800 tokens)")
+    p.add_argument("--entity-bonus", type=float, default=0.1)
+    main(p.parse_args())
