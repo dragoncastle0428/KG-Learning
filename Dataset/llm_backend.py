@@ -14,7 +14,6 @@ For an OpenAI-compatible endpoint set:
   LLM_THINKING_BUDGET  with thinking on, max reasoning tokens per call (vLLM
                     thinking_token_budget; ignored if the server does not support it)
   LLM_TIMEOUT       seconds per call (default 300, thinking can take a while)
-  LLM_VERBOSE       1 (default) prints time and token counts for each call
 
 Both backends return a parsed Pydantic object, or None if the call failed.
 """
@@ -22,6 +21,7 @@ Both backends return a parsed Pydantic object, or None if the call failed.
 import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Optional, Type
@@ -99,6 +99,14 @@ def _gemini_call(prompt: str, schema: Type[BaseModel], timeout: int) -> Optional
 
 
 # ── OpenAI-compatible (ELM etc.) ─────────────────────────────────────────────
+
+# Time and token counts of the last successful call, for the caller's log line.
+_last_call = threading.local()
+
+
+def last_call_info() -> str:
+    return getattr(_last_call, "info", "-")
+
 
 _openai_client = None
 
@@ -187,11 +195,9 @@ def _openai_call(prompt: str, schema: Type[BaseModel], timeout: int,
                 timeout=timeout,
                 extra_body=extra_body,
             )
-            if os.getenv("LLM_VERBOSE", "1") == "1":
-                u = response.usage
-                out_tok = getattr(u, "completion_tokens", "?") if u else "?"
-                in_tok = getattr(u, "prompt_tokens", "?") if u else "?"
-                print(f"({time.time() - t0:.0f}s, in {in_tok} / out {out_tok} tok)", end=" ", flush=True)
+            u = response.usage
+            _last_call.info = (f"{time.time() - t0:.0f}s, in {getattr(u, 'prompt_tokens', '?')} / "
+                               f"out {getattr(u, 'completion_tokens', '?')} tok") if u else f"{time.time() - t0:.0f}s"
             return parse_response(response.choices[0].message.content or "", schema)
         except APITimeoutError:
             print(f"\n  ⏱️ [타임아웃 {timeout}s] 재시도 {attempt}/{max_retries}")
