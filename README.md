@@ -90,6 +90,8 @@ v7.1 (after a review of the 20-document Qwen sample):
 - Call 3 uses invented examples (the earlier ones came from the sample documents) and a negative example of a date belonging to a different event;
 - each document's `meta` records pipeline version, model, input file and thinking settings; resuming refuses to append to an output file made by another version, model or input order, or with a broken last line; a failed call is retried on its own instead of restarting the document.
 
+v7.2: Call 3 no longer adds qualifiers to static geographic and category relations (P17, P131, P150, P27, P361, …). In the v7.1 sample 37 of 86 gold triples with qualifiers were of this kind, and most of those qualifiers were the time of another event (e.g. the year a person moved to a town attached to "town located in province").
+
 With gold triples merged in, the plain-triple baseline for the GraphRAG comparison should be the same v7 graph with qualifiers removed, so that qualifiers are the only difference.
 
 ### Dataset versions
