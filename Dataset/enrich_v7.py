@@ -27,7 +27,7 @@ import difflib
 from pydantic import BaseModel, Field
 from typing import List, Literal
 
-from llm_backend import llm_call, BACKEND, SLEEP_BETWEEN_DOCS
+from llm_backend import llm_call, last_call_info, BACKEND, SLEEP_BETWEEN_DOCS
 
 
 RELATION_MAP = {
@@ -40,7 +40,7 @@ RELATION_MAP = {
     "P131": "located in", "P36": "capital", "P47": "shares border", "P1992": "proximate points",
     "P585": "point in time", "P577": "publication date", "P50": "author", "P57": "director",
     "P175": "performer", "P166": "award received", "P1411": "nominated for",
-    "P1056": "product or material produced", "P1444": "destination point", "P3608": "regulated by",
+    "P1056": "product or material produced", "P1444": "destination point",
     "P6": "head of government", "P27": "country of citizenship", "P30": "continent",
     "P31": "instance of", "P35": "head of state", "P37": "official language",
     "P39": "position held", "P40": "child", "P54": "member of sports team",
@@ -66,6 +66,59 @@ RELATION_MAP = {
     "P1376": "capital of", "P1412": "languages spoken or written",
     "P1441": "present in work", "P3373": "sibling", "P190": "sister city"
 }
+
+# Direction hints shown in the relation menu: (head) → (tail).
+RELATION_DIRECTION = {
+    "P112": "organization → its founder", "P127": "thing → its owner",
+    "P749": "organization → its parent org", "P355": "organization → its subsidiary",
+    "P159": "organization → place of its headquarters", "P108": "person → employer",
+    "P69": "person → school", "P50": "written work → its author", "P57": "film → its director",
+    "P58": "film → its screenwriter", "P86": "work → its composer", "P162": "work → its producer",
+    "P170": "work → its creator", "P175": "work or song → its performer",
+    "P161": "film → cast member", "P676": "song → its lyricist", "P176": "product → manufacturer",
+    "P178": "product → developer", "P264": "artist or album → record label",
+    "P272": "film → production company", "P123": "work → publisher",
+    "P22": "child → father", "P25": "child → mother", "P40": "parent → child",
+    "P6": "place → head of government", "P35": "country → head of state",
+    "P131": "place → larger place it is in", "P150": "larger place → place it contains",
+    "P361": "part → the whole", "P527": "whole → its part",
+    "P710": "event → participant", "P1344": "person or team → event",
+    "P1365": "new thing → thing it replaced", "P1366": "old thing → thing that replaced it",
+    "P155": "item → previous item", "P156": "item → next item",
+}
+
+def relation_menu_text() -> str:
+    return "\n".join(
+        f"  - {pid}: {desc}" + (f"  ({RELATION_DIRECTION[pid]})" if pid in RELATION_DIRECTION else "")
+        for pid, desc in RELATION_MAP.items())
+
+# Relations whose head and tail are often swapped in the v4 input. If an LLM
+# triple has exactly the reversed entity types, head and tail are swapped back.
+WORK_RELS = {"P50", "P57", "P58", "P86", "P162", "P170", "P175", "P161", "P676"}
+EXPECTED_TYPES = {r: ({"MISC", "EVENT"}, {"PER"}) for r in WORK_RELS}
+EXPECTED_TYPES.update({"P112": ({"ORG"}, {"PER"}), "P108": ({"PER"}, {"ORG"}), "P69": ({"PER"}, {"ORG"})})
+
+def fix_llm_labels(vertex_set: list, labels: list) -> dict:
+    """Clean LLM triples before the calls: drop P-IDs not in the menu and swap
+    head/tail of triples whose entity types show they are reversed."""
+    stats = {"invalid_pid": 0, "flipped": 0}
+    keep = []
+    for l in labels:
+        if l.get("source", "llm") != "llm":
+            keep.append(l)
+            continue
+        if l["r"] not in RELATION_MAP:
+            stats["invalid_pid"] += 1
+            continue
+        if l["r"] in EXPECTED_TYPES:
+            ht, tt = vertex_set[l["h"]][0]["type"], vertex_set[l["t"]][0]["type"]
+            exp_h, exp_t = EXPECTED_TYPES[l["r"]]
+            if ht in exp_t and tt in exp_h:
+                l["h"], l["t"] = l["t"], l["h"]
+                stats["flipped"] += 1
+        keep.append(l)
+    labels[:] = keep
+    return stats
 
 VALID_QUALIFIER_TYPES = {"WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW"}
 
@@ -180,8 +233,9 @@ def _mention(m: dict) -> dict:
 def merge_gold(sample: dict, gold: dict) -> tuple[dict, dict]:
     """Add Re-DocRED gold triples to an LLM-extracted document.
 
-    Gold entities are matched to existing vertices by an overlapping mention span
-    or the same normalised name ("the" and punctuation ignored); unmatched ones are appended. A gold triple that already
+    Gold entities are matched to existing vertices by an identical mention span or
+    an identical normalised name ("the" and punctuation ignored); unmatched ones are
+    appended as new vertices. A gold triple that already
     exists becomes source "both"; otherwise it is added as source "gold".
     """
     vertex_set = [list(g) for g in sample["vertexSet"]]
@@ -192,28 +246,25 @@ def merge_gold(sample: dict, gold: dict) -> tuple[dict, dict]:
         name = re.sub(r"[^a-z0-9 ]", "", name.lower())
         return re.sub(r"^the ", "", " ".join(name.split()))
 
-    by_name, spans = {}, []
+    by_name, by_span = {}, {}
     for i, vg in enumerate(vertex_set):
         for m in vg:
             by_name.setdefault(norm(m["name"]), i)
             if m.get("sent_id", -1) != -1:
-                spans.append((m["sent_id"], m["pos"][0], m["pos"][1], i))
+                by_span.setdefault((m["sent_id"], tuple(m["pos"])), i)
 
-    def by_overlap(m: dict):
-        for sid, a, b, i in spans:
-            if sid == m["sent_id"] and a < m["pos"][1] and m["pos"][0] < b:
-                return i
-        return None
-
+    # Exact span first, then exact normalised name, over all mentions. A partial
+    # overlap is not enough ("Abraham Lincoln" inside "last Abraham Lincoln and
+    # Stephen Douglas debate"): such gold entities stay separate vertices, and
+    # Call 2 may still merge an LLM-only duplicate into them.
     gmap, claimed = {}, set()
     for gi, gvg in enumerate(gold["vertexSet"]):
         target = None
-        for m in gvg:
-            for cand in (by_overlap(m), by_name.get(norm(m["name"]))):
-                if cand is not None and cand not in claimed:
-                    target = cand
-                    break
-            if target is not None:
+        cands = [by_span.get((m["sent_id"], tuple(m["pos"]))) for m in gvg]
+        cands += [by_name.get(norm(m["name"])) for m in gvg]
+        for cand in cands:
+            if cand is not None and cand not in claimed:
+                target = cand
                 break
         if target is None:  # new vertex with the gold mentions
             vertex_set.append([_mention(m) for m in gvg])
@@ -570,12 +621,17 @@ For each numbered triple, decide whether the document states extra context for T
 Rules:
 - A qualifier describes the circumstances of THIS relation (when it held, where it
   happened, in what role, why, how). It must NOT describe the head or tail entity itself.
-    Bad:  (Miles Davis) --[country of citizenship]--> (United States)  WHAT: jazz musician
-          (that describes Miles Davis, not his citizenship)
-    Bad:  (Short Film Jury Prize) --[part of]--> (Cannes Film Festival)  WHERE: Cannes Film Festival
+    Bad:  (Tomas Berg) --[country of citizenship]--> (Norway)  WHAT: jazz pianist
+          (that describes Tomas Berg, not his citizenship)
+    Bad:  (Golden Reel Award) --[part of]--> (Lisbon Film Week)  WHERE: Lisbon Film Week
           (repeats the tail)
-    Good: (Herbert Morrison) --[participant in]--> (Second World War)  WHEN: October 1940
-    Good: (Thomas Wolff) --[date of death]--> (July 31, 2000)  HOW: car accident
+    Bad:  (Maria Lind) --[located in]--> (Ontario)   WHEN: 1981
+          (1981 is when Maria Lind moved there, a different event; the place
+          relation itself has no date)
+    Good: (Maria Lind) --[employer]--> (Northfield Bank)  WHAT: chief economist; WHEN: 1985 to 1992
+    Good: (Harbour Bridge) --[date of official opening]--> (4 May 1932)  WHO: the Duke of Kent
+    For each qualifier, there must be a sentence in the document that links this value
+    to THIS relation, not just a sentence that contains the value.
 - The type must fit the value: WHEN only for times or dates, WHERE only for places.
 - Only use information the document states about this specific fact. Do not infer or invent.
 - qualifier_value: at most 7 words, copied from the document where possible.
@@ -595,7 +651,7 @@ Rules:
 
 def build_call1_prompt(doc_text: str, doc_title: str,
                        existing_triples_str: str, misc_entities: list[dict]) -> str:
-    relation_menu = "\n".join(f"  - {pid}: {desc}" for pid, desc in RELATION_MAP.items())
+    relation_menu = relation_menu_text()
     misc_str = "\n".join(
         f"  - \"{m['name']}\" (appears as {m['role']} in {m['triple']})"
         for m in misc_entities
@@ -653,7 +709,7 @@ RELATION MENU
 
 def build_call2_prompt(doc_text: str, doc_title: str,
                        existing_triples_str: str) -> str:
-    relation_menu = "\n".join(f"  - {pid}: {desc}" for pid, desc in RELATION_MAP.items())
+    relation_menu = relation_menu_text()
 
     return f"""
 You are a Knowledge Graph editor performing a CORRECTION pass.
@@ -694,6 +750,44 @@ only their qualifiers.
 
 # ── 메인 ─────────────────────────────────────────────────────────────────────
 
+PIPELINE_VERSION = "v7.1"
+
+
+def check_resume(output_file: str, documents: list, start: int, meta: dict) -> int:
+    """Number of documents already in output_file, after checking that they are
+    the same documents, in the same order, made by the same pipeline and model."""
+    if not os.path.exists(output_file):
+        return 0
+    done = 0
+    with open(output_file, encoding="utf-8") as f:
+        for k, line in enumerate(f):
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                raise SystemExit(f"🛑 {output_file} {k+1}번째 줄이 깨져 있습니다(중간에 꺼진 경우). "
+                                 "그 줄을 지우고 다시 실행하세요.")
+            want = documents[start + k]["title"] if start + k < len(documents) else None
+            m = d.get("meta", {})
+            if d.get("title") != want or m.get("pipeline") != meta["pipeline"] or m.get("model") != meta["model"]:
+                raise SystemExit(
+                    f"🛑 {output_file} 의 {k+1}번째 문서가 지금 실행과 맞지 않습니다 "
+                    f"(제목 {d.get('title')!r} / 버전 {m.get('pipeline')} / 모델 {m.get('model')}). "
+                    "다른 버전이나 입력으로 만든 파일이니 출력 파일 이름을 바꾸거나 지우고 다시 실행하세요.")
+            done += 1
+    return done
+
+
+def call_with_retry(prompt: str, schema, label: str, title: str):
+    for attempt in range(1, MAX_DOC_FAILURES + 1):
+        result = llm_call(prompt, schema)
+        if result is not None:
+            return result, last_call_info()
+        print(f"❌ {label} 실패 ({attempt}/{MAX_DOC_FAILURES}) - 10초 후 재시도...", end=" ", flush=True)
+        time.sleep(10)
+    raise SystemExit(f"\n🛑 '{title}' 문서의 {label}에서 {MAX_DOC_FAILURES}번 연속 실패해서 중단합니다. "
+                     "위의 에러 메시지를 확인하세요. 다시 실행하면 이 문서부터 이어집니다.")
+
+
 def process(input_file: str, output_file: str, start: int = 0, limit: int | None = None,
             gold_file: str | None = None):
     with open(input_file, "r", encoding="utf-8") as f:
@@ -704,108 +798,83 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
             gold = {d["title"]: d for d in json.load(f)}
     end = len(documents) if limit is None else min(len(documents), start + limit)
     documents = documents[:end]
+    if gold:
+        missing = [d["title"] for d in documents[start:] if d["title"] not in gold]
+        if missing:
+            raise SystemExit(f"🛑 Re-DocRED에 없는 문서: {missing[:5]}")
+
+    meta = {"pipeline": PIPELINE_VERSION, "backend": BACKEND, "model": os.getenv("LLM_MODEL", ""),
+            "input": os.path.basename(input_file),
+            "thinking": os.getenv("LLM_THINKING", "1"), "thinking_budget": os.getenv("LLM_THINKING_BUDGET", "")}
 
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
-    done = (sum(1 for _ in open(output_file, encoding="utf-8"))
-            if os.path.exists(output_file) else 0)
-    start_idx = start + done
-    print(f"🚀 backend={BACKEND} | {start_idx}번 문서부터 {len(documents)}번까지")
+    start_idx = start + check_resume(output_file, documents, start, meta)
+    n = len(documents)
+    print(f"🚀 {PIPELINE_VERSION} backend={BACKEND} | {start_idx}번 문서부터 {n}번까지")
 
-    totals = {"gold": 0, "gold_matched": 0, "added": 0, "ungrounded": 0, "demoted": 0, "retyped": 0,
+    totals = {"gold": 0, "gold_matched": 0, "invalid_pid": 0, "flipped": 0,
+              "added": 0, "ungrounded": 0, "demoted": 0, "retyped": 0,
               "merged": 0, "deduped": 0, "r_changed": 0, "q_changed": 0, "q_filled": 0}
-    meta = {"pipeline": "v7", "backend": BACKEND, "model": os.getenv("LLM_MODEL", "")}
 
     run_t0, run_done = time.time(), 0
-    for i in range(start_idx, len(documents)):
-        sample = documents[i]
+    for i in range(start_idx, n):
+        sample = dict(documents[i])
+        title = sample["title"]
         doc_text = flatten_document(sample["sents"])
+        t0 = time.time()
+        sample["labels"] = [dict(l, source=l.get("source", "llm")) for l in sample["labels"]]
+        stats_fix = fix_llm_labels(sample["vertexSet"], sample["labels"])
         stats0 = {"gold": 0, "gold_matched": 0}
         if gold:
-            if sample["title"] not in gold:
-                raise SystemExit(f"🛑 Re-DocRED에 '{sample['title']}' 문서가 없습니다.")
-            sample, stats0 = merge_gold(sample, gold[sample["title"]])
+            sample, stats0 = merge_gold(sample, gold[title])
+        print(f"[{i+1}/{n}] '{title}' [정답:{stats0['gold']} 일치:{stats0['gold_matched']} "
+              f"P-ID삭제:{stats_fix['invalid_pid']} 방향수정:{stats_fix['flipped']}]", end=" ", flush=True)
 
-        failures = 0
-        doc_t0 = time.time()
-        while True:
-            if failures >= MAX_DOC_FAILURES:
-                # Stop instead of retrying forever (e.g. wrong key or model name).
-                # Nothing was written for this document, so re-running resumes here.
-                raise SystemExit(f"\n🛑 '{sample['title']}' 문서에서 {failures}번 연속 실패해서 중단합니다. "
-                                 "위의 에러 메시지를 확인하세요. 다시 실행하면 이 문서부터 이어집니다.")
-            print(f"[{i+1}/{len(documents)}] '{sample['title']}' [정답:{stats0['gold']} 일치:{stats0['gold_matched']}]", end=" ", flush=True)
+        # ── LLM Call 1: 누락 추가 + MISC 처리 ──
+        result1, info = call_with_retry(build_call1_prompt(
+            doc_text, title,
+            format_triples(sample["vertexSet"], sample["labels"]),
+            get_misc_entities(sample["vertexSet"], sample["labels"])), Call1Result, "Call1", title)
+        after_c1, stats1 = apply_call1(sample, result1)
+        fix_llm_labels(after_c1["vertexSet"], after_c1["labels"])  # same checks on new triples
+        print(f"({info}) [C1 추가:{stats1['added']} 근거없음:{stats1['ungrounded']} "
+              f"강등:{stats1['demoted']} 재분류:{stats1['retyped']}]", end=" ", flush=True)
 
-            # ── LLM Call 1: 누락 추가 + MISC 처리 ──
-            c1_prompt = build_call1_prompt(
-                doc_text, sample["title"],
-                format_triples(sample["vertexSet"], sample["labels"]),
-                get_misc_entities(sample["vertexSet"], sample["labels"])
-            )
-            result1 = llm_call(c1_prompt, Call1Result)
-            if result1 is None:
-                failures += 1
-                print("❌ Call1 실패 - 10초 후 재시도...")
-                time.sleep(10)
-                continue
+        # ── LLM Call 2: 교정 패스 ──
+        result2, info = call_with_retry(build_call2_prompt(
+            doc_text, title,
+            format_triples(after_c1["vertexSet"], after_c1["labels"])), Call2Result, "Call2", title)
+        after_c2, stats2 = apply_call2(after_c1, result2)
+        print(f"({info}) [C2 병합:{stats2['merged']} 중복:{stats2['deduped']} "
+              f"P-ID:{stats2['r_changed']} Q:{stats2['q_changed']}]", end=" ", flush=True)
 
-            sample_after_c1, stats1 = apply_call1(sample, result1)
-            print(f"[C1 추가:{stats1['added']} 근거없음:{stats1['ungrounded']} 강등:{stats1['demoted']} 재분류:{stats1['retyped']}]", end=" ", flush=True)
+        # ── LLM Call 3: qualifier가 없는 트리플에 qualifier 채우기 ──
+        ids = triples_without_qualifiers(after_c2["labels"])
+        stats3, final = {"q_filled": 0}, after_c2
+        if ids:
+            result3, info = call_with_retry(build_call3_prompt(
+                doc_text, title, after_c2["vertexSet"], after_c2["labels"], ids), Call3Result, "Call3", title)
+            final, stats3 = apply_call3(after_c2, ids, result3)
+            print(f"({info})", end=" ", flush=True)
+        print(f"[C3 채움:{stats3['q_filled']}/{len(ids)}] ✅ {time.time() - t0:.0f}초")
 
-            # ── LLM Call 2: 교정 패스 ──
-            c2_prompt = build_call2_prompt(
-                doc_text, sample["title"],
-                format_triples(sample_after_c1["vertexSet"], sample_after_c1["labels"])
-            )
-            result2 = llm_call(c2_prompt, Call2Result)
-            if result2 is None:
-                failures += 1
-                print("❌ Call2 실패 - 10초 후 재시도...")
-                time.sleep(10)
-                continue
+        drop_entity_qualifiers(final["vertexSet"], final["labels"])
+        final["meta"] = meta
+        with open(output_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(final, ensure_ascii=False) + "\n")
 
-            sample_after_c2, stats2 = apply_call2(sample_after_c1, result2)
-            print(f"[C2 병합:{stats2['merged']} 중복:{stats2['deduped']} P-ID:{stats2['r_changed']} Q:{stats2['q_changed']}]", end=" ", flush=True)
-
-            # ── LLM Call 3: qualifier가 없는 트리플에 qualifier 채우기 ──
-            ids = triples_without_qualifiers(sample_after_c2["labels"])
-            stats3 = {"q_filled": 0}
-            final_sample = sample_after_c2
-            if ids:
-                result3 = llm_call(build_call3_prompt(
-                    doc_text, sample["title"], sample_after_c2["vertexSet"],
-                    sample_after_c2["labels"], ids), Call3Result)
-                if result3 is None:
-                    failures += 1
-                    print("❌ Call3 실패 - 10초 후 재시도...")
-                    time.sleep(10)
-                    continue
-                final_sample, stats3 = apply_call3(sample_after_c2, ids, result3)
-            print(f"[C3 채움:{stats3['q_filled']}/{len(ids)}] ✅ {time.time() - doc_t0:.0f}초")
-
-            for k in stats0:
-                totals[k] += stats0[k]
-            for k in stats1:
-                totals[k] += stats1[k]
-            for k in stats2:
-                totals[k] += stats2[k]
-            for k in stats3:
-                totals[k] += stats3[k]
-
-            drop_entity_qualifiers(final_sample["vertexSet"], final_sample["labels"])
-            final_sample["meta"] = meta
-            with open(output_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(final_sample, ensure_ascii=False) + "\n")
-
-            run_done += 1
+        for st in (stats_fix, stats0, stats1, stats2, stats3):
+            for k, v in st.items():
+                totals[k] = totals.get(k, 0) + v
+        run_done += 1
+        left = n - i - 1
+        if left:
             avg = (time.time() - run_t0) / run_done
-            left = len(documents) - i - 1
-            if left:
-                print(f"   ⏳ 문서당 평균 {avg:.0f}초 · 남은 {left}개 예상 {avg * left / 3600:.1f}시간")
+            print(f"   ⏳ 문서당 평균 {avg:.0f}초 · 남은 {left}개 예상 {avg * left / 3600:.1f}시간")
+        time.sleep(SLEEP_BETWEEN_DOCS)
 
-            time.sleep(SLEEP_BETWEEN_DOCS)
-            break
-
-    print(f"\n✅ 완료: {len(documents)}개 문서")
+    print(f"\n✅ 완료: {n}개 문서")
+    print(f"   [입력 정리] 메뉴에 없는 P-ID 삭제: {totals['invalid_pid']} | 방향 수정: {totals['flipped']}")
     print(f"   [정답 병합] Re-DocRED 트리플: {totals['gold']} | LLM 트리플과 일치: {totals['gold_matched']}")
     print(f"   [Call 1] 관계 추가: {totals['added']} | 근거 없음(버림): {totals['ungrounded']} | MISC 강등: {totals['demoted']} | 재분류: {totals['retyped']}")
     print(f"   [Call 2] 병합: {totals['merged']} | 중복 병합: {totals['deduped']} | P-ID 교정: {totals['r_changed']} | Q 교정: {totals['q_changed']}")

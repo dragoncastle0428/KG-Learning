@@ -83,6 +83,13 @@ Compared with v4 on the same document, v6 connects a previously isolated node an
 - each document records the pipeline version and model under `meta`;
 - **Re-DocRED gold triples are merged in.** v2–v4 re-extracted each document from scratch rather than annotating the existing labels, so v6 kept only about 10% of the Re-DocRED triples for its documents (and 82% of v6 triples are not in Re-DocRED). v7 merges every Re-DocRED triple (`Dataset/Re-DocRED/train_revised.json`, MIT) into the document before the LLM calls. Each label has `source`: `gold` (Re-DocRED only), `llm` (LLM only) or `both`. Gold triples keep their P-ID, are never deleted by MISC demotion, and a gold entity is never merged away. A third call (qualifier fill) lists every triple still without qualifiers, mostly gold ones, and adds 5W1H context where the text gives it (in the first 20-document sample, Call 2 alone added qualifiers to none of the 456 gold-only triples).
 
+v7.1 (after a review of the 20-document Qwen sample):
+
+- gold entities are aligned to LLM vertices only by an identical mention span or identical normalised name; partial overlaps had turned "Abraham Lincoln" into "last Abraham Lincoln and Stephen Douglas debate" and "Virginia" into "3rd Virginia Secretary of Agriculture and Forestry";
+- LLM triples are cleaned before the calls: P-IDs outside the menu are dropped (P3608 "regulated by", 142 edges in v4_clean, is not a valid use of that property and was removed from the menu), and 2,183 edges whose entity types show reversed direction are swapped (e.g. person → founded by → organisation); the relation menu now shows the direction of common asymmetric relations;
+- Call 3 uses invented examples (the earlier ones came from the sample documents) and a negative example of a date belonging to a different event;
+- each document's `meta` records pipeline version, model, input file and thinking settings; resuming refuses to append to an output file made by another version, model or input order, or with a broken last line; a failed call is retried on its own instead of restarting the document.
+
 With gold triples merged in, the plain-triple baseline for the GraphRAG comparison should be the same v7 graph with qualifiers removed, so that qualifiers are the only difference.
 
 ### Dataset versions
