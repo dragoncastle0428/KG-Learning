@@ -51,6 +51,49 @@
       "args": [
         "--output", "./Dataset/HypeRelDocRED/train/train_enriched_v7.jsonl"
       ]
+    },
+    {
+      "name": "QA-1. QA 문서 고르기 (v7에서 끝난 문서 중)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/select_docs.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "QA-2. QA 생성 파일럿 (10문서)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/generate_qa.py",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "args": ["--limit", "10", "--output", "./QA/data/qa_candidates_pilot.jsonl"]
+    },
+    {
+      "name": "QA-3. QA 생성 (200문서)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/generate_qa.py",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "QA-4. 검토용 엑셀 만들기 (QA + qualifier)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/build_review.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "QA-5. 검토 결과 정리 (최종 QA + qualifier 정밀도)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/finalize_review.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
     }
   ]
 }
