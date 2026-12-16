@@ -515,6 +515,21 @@ def apply_call2(sample: dict, result: Call2Result) -> tuple[dict, dict]:
 
 # ── Call 3: qualifier가 없는 트리플에 qualifier 채우기 ─────────────────────
 
+def entity_names(vertex_set: list, lbl: dict) -> set:
+    """Normalised mention names of a triple's head and tail (for filtering qualifiers)."""
+    return {clean_text(m["name"]) for i in (lbl["h"], lbl["t"]) for m in vertex_set[i]
+            if len(clean_text(m["name"])) > 2}
+
+def drop_entity_qualifiers(vertex_set: list, labels: list) -> int:
+    """Remove qualifiers whose value is just the head or tail entity name."""
+    removed = 0
+    for l in labels:
+        names = entity_names(vertex_set, l)
+        keep = [q for q in l.get("qualifiers", []) if clean_text(q["qualifier_value"]) not in names]
+        removed += len(l.get("qualifiers", [])) - len(keep)
+        l["qualifiers"] = keep
+    return removed
+
 def triples_without_qualifiers(labels: list) -> list[int]:
     return [i for i, l in enumerate(labels) if not l.get("qualifiers")]
 
@@ -525,6 +540,8 @@ def apply_call3(sample: dict, ids: list[int], result: Call3Result) -> tuple[dict
     for fill in result.fills:
         if fill.id in allowed and not labels[fill.id].get("qualifiers"):
             qs = normalize_qualifiers([q.model_dump() for q in fill.qualifiers])
+            ends = entity_names(sample["vertexSet"], labels[fill.id])
+            qs = [q for q in qs if not any(n in clean_text(q["qualifier_value"]) for n in ends)]
             if qs:
                 labels[fill.id]["qualifiers"] = qs
                 stats["q_filled"] += 1
@@ -551,10 +568,20 @@ For each numbered triple, decide whether the document states extra context for T
   HOW   - manner or means
 
 Rules:
+- A qualifier describes the circumstances of THIS relation (when it held, where it
+  happened, in what role, why, how). It must NOT describe the head or tail entity itself.
+    Bad:  (Miles Davis) --[country of citizenship]--> (United States)  WHAT: jazz musician
+          (that describes Miles Davis, not his citizenship)
+    Bad:  (Short Film Jury Prize) --[part of]--> (Cannes Film Festival)  WHERE: Cannes Film Festival
+          (repeats the tail)
+    Good: (Herbert Morrison) --[participant in]--> (Second World War)  WHEN: October 1940
+    Good: (Thomas Wolff) --[date of death]--> (July 31, 2000)  HOW: car accident
+- The type must fit the value: WHEN only for times or dates, WHERE only for places.
 - Only use information the document states about this specific fact. Do not infer or invent.
 - qualifier_value: at most 7 words, copied from the document where possible.
-- Do not repeat the head or tail entity as a qualifier value.
-- Return an entry only for triples that get at least one qualifier. Most triples may get none.
+- Never use the head or tail entity (or a phrase containing it) as a qualifier value.
+- Return an entry only for triples that get at least one qualifier. Most triples, especially
+  simple location or citizenship facts, should get none.
 
 [TRIPLES]
 {{triples}}
@@ -764,6 +791,7 @@ def process(input_file: str, output_file: str, start: int = 0, limit: int | None
             for k in stats3:
                 totals[k] += stats3[k]
 
+            drop_entity_qualifiers(final_sample["vertexSet"], final_sample["labels"])
             final_sample["meta"] = meta
             with open(output_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(final_sample, ensure_ascii=False) + "\n")
