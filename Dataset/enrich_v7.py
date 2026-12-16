@@ -581,8 +581,15 @@ def drop_entity_qualifiers(vertex_set: list, labels: list) -> int:
         l["qualifiers"] = keep
     return removed
 
+# Static geographic / membership-in-category relations. In the v7.1 sample most
+# Call 3 qualifiers on these were times of other events ("Mackenzie located in
+# British Columbia, WHEN 1974" = the year a person moved there), so Call 3 skips them.
+STATIC_RELS = {"P17", "P131", "P150", "P30", "P361", "P527", "P27", "P172", "P1001", "P206",
+               "P205", "P706", "P403", "P36", "P1376", "P37", "P364", "P495", "P31", "P279",
+               "P171", "P140", "P47", "P1336"}
+
 def triples_without_qualifiers(labels: list) -> list[int]:
-    return [i for i, l in enumerate(labels) if not l.get("qualifiers")]
+    return [i for i, l in enumerate(labels) if not l.get("qualifiers") and l["r"] not in STATIC_RELS]
 
 def apply_call3(sample: dict, ids: list[int], result: Call3Result) -> tuple[dict, dict]:
     labels = [dict(l) for l in sample["labels"]]
@@ -750,7 +757,7 @@ only their qualifiers.
 
 # ── 메인 ─────────────────────────────────────────────────────────────────────
 
-PIPELINE_VERSION = "v7.1"
+PIPELINE_VERSION = "v7.2"
 
 
 def check_resume(output_file: str, documents: list, start: int, meta: dict) -> int:
