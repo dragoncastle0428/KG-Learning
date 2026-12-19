@@ -43,20 +43,35 @@ def main(args):
 
     rng = random.Random(args.seed)
     rich = [t for t in titles if n_time_entities(gold[t]) >= args.min_time]
-    rng.shuffle(rich)
-    cond = rich[:args.n_cond]
-    cond_set = set(cond)
-    rest = [t for t in titles if t not in cond_set]
-    rng.shuffle(rest)
-    plain = rest[:args.n_qa - len(cond)]
-    qa = cond + plain
-    distractors = rest[len(plain):len(plain) + args.n_distractors]
+    if args.qa_from:
+        # QA documents are fixed by an existing candidates file (questions already written)
+        with open(args.qa_from, encoding="utf-8") as f:
+            qa = [json.loads(line)["title"] for line in f if line.strip()]
+        missing = [t for t in qa if t not in set(titles)]
+        if missing:
+            raise SystemExit(f"🛑 v7에 없는 QA 문서: {missing[:5]}")
+        rich_set = set(rich)
+        cond = [t for t in qa if t in rich_set]
+        qa_set = set(qa)
+        rest = [t for t in titles if t not in qa_set]
+        rng.shuffle(rest)
+        plain = [t for t in qa if t not in rich_set]
+        distractors = rest[:args.n_distractors]
+    else:
+        rng.shuffle(rich)
+        cond = rich[:args.n_cond]
+        cond_set = set(cond)
+        rest = [t for t in titles if t not in cond_set]
+        rng.shuffle(rest)
+        plain = rest[:args.n_qa - len(cond)]
+        qa = cond + plain
+        distractors = rest[len(plain):len(plain) + args.n_distractors]
     qa_set = set(qa)
     qual = [t for t in titles if t not in qa_set]
 
     split = {
         "meta": {"v7": os.path.basename(args.v7), "v7_docs": len(titles), "seed": args.seed,
-                 "min_time": args.min_time, "rich_docs": len(rich)},
+                 "min_time": args.min_time, "rich_docs": len(rich), "qa_from": args.qa_from},
         "qa_docs": qa,
         "cond_docs": cond,
         "distractor_docs": distractors,
@@ -81,4 +96,6 @@ if __name__ == "__main__":
     p.add_argument("--min-time", type=int, default=3, help="TIME entities needed to count as date-rich")
     p.add_argument("--n-distractors", type=int, default=300)
     p.add_argument("--seed", type=int, default=13)
+    p.add_argument("--qa-from", default=None,
+                   help="use the documents of this candidates file as QA documents (only distractors are sampled)")
     main(p.parse_args())
