@@ -50,6 +50,16 @@ def main(args):
     done = set()
     if os.path.exists(args.output):
         done = {(r["qid"], r["system"]) for r in load_jsonl(args.output)}
+    reuse = [s for s in args.reuse_systems.split(",") if s]
+    if args.reuse_from and reuse:
+        os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
+        copied = [r for r in load_jsonl(args.reuse_from)
+                  if r["system"] in reuse and (r["qid"], r["system"]) not in done]
+        with open(args.output, "a", encoding="utf-8") as f:
+            for r in copied:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        done |= {(r["qid"], r["system"]) for r in copied}
+        print(f"♻️ {args.reuse_from} 에서 {', '.join(reuse)} 판정 {len(copied)}개를 그대로 가져왔습니다")
     todo = [a for a in answers if (a["qid"], a["system"]) not in done]
     print(f"🚀 judge {model} | 남은 판정 {len(todo)}개")
 
@@ -81,4 +91,6 @@ if __name__ == "__main__":
     p.add_argument("--qa", default="./QA/data/qa_v1.jsonl")
     p.add_argument("--answers", default="./results/eval/answers.jsonl")
     p.add_argument("--output", default="./results/eval/judgements.jsonl")
+    p.add_argument("--reuse-from", default="", help="judgements.jsonl of an earlier run to copy from")
+    p.add_argument("--reuse-systems", default="", help="systems whose judgements are copied, e.g. text,oracle")
     main(p.parse_args())
