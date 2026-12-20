@@ -1,7 +1,8 @@
 """Step 4: read the filled review spreadsheets.
 
 QA: a question is kept when answerable=yes, answer_ok is ok or fixed,
-unambiguous=yes, and (for C1) condition_needed=yes. type_ok can move a question
+unambiguous=yes, (for C1) condition_needed=yes, and the note does not contain
+"[dup]" (marks a near-duplicate of another question). type_ok can move a question
 to another type. Each type is filled up to its target in sheet order. The final
 set goes to QA/data/qa_v1.jsonl.
 
@@ -49,6 +50,8 @@ def finalize_qa(args):
         qtype = r["type"] if r["type_ok"] in ("", "ok") else r["type_ok"]
         ok = (r["answerable"] == "yes" and r["answer_ok"] in ("ok", "fixed") and r["unambiguous"] == "yes"
               and (qtype != "C1" or r["condition_needed"] == "yes"))
+        if "[dup]" in r["note"]:
+            ok = False
         if r["answer_ok"] == "fixed" and not r["fixed_answer"]:
             print(f"⚠️ {r['qid']}: answer_ok=fixed 인데 fixed_answer가 비어 있어 제외합니다")
             ok = False
@@ -58,6 +61,10 @@ def finalize_qa(args):
                     fails[col] += 1
             if r["answer_ok"] == "wrong":
                 fails["answer_wrong"] += 1
+            if qtype == "C1" and r["condition_needed"] != "yes":
+                fails["c1_condition_not_needed"] += 1
+            if "[dup]" in r["note"]:
+                fails["duplicate"] += 1
             continue
         fails["passed"] += 1
         if count[qtype] >= TARGETS[qtype]:
