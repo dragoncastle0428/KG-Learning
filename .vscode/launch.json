@@ -120,6 +120,122 @@
       "program": "${workspaceFolder}/QA/score.py",
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal"
+    },
+    {
+      "name": "E-1a. RAG 답변 + 별칭 (triple/hyper만 다시)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/eval_rag.py",
+      "args": [
+        "--aliases",
+        "--systems",
+        "triple,hyper",
+        "--reuse-from",
+        "./results/eval/answers.jsonl",
+        "--reuse-systems",
+        "text,oracle",
+        "--output",
+        "./results/eval_alias/answers.jsonl"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "E-2a. judge 채점 (별칭)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/judge.py",
+      "args": [
+        "--answers",
+        "./results/eval_alias/answers.jsonl",
+        "--output",
+        "./results/eval_alias/judgements.jsonl",
+        "--reuse-from",
+        "./results/eval/judgements.jsonl",
+        "--reuse-systems",
+        "text,oracle"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "E-3a. 점수 계산 (별칭)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/score.py",
+      "args": [
+        "--answers",
+        "./results/eval_alias/answers.jsonl",
+        "--judgements",
+        "./results/eval_alias/judgements.jsonl",
+        "--output",
+        "./results/eval_alias/scores.json",
+        "--judge-check",
+        "./results/eval_alias/judge_check.xlsx"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "E-1b. RAG 답변 + 별칭, 전체 2,970문서 코퍼스",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/eval_rag.py",
+      "args": [
+        "--corpus",
+        "all",
+        "--aliases",
+        "--systems",
+        "text,triple,hyper",
+        "--reuse-from",
+        "./results/eval/answers.jsonl",
+        "--reuse-systems",
+        "oracle",
+        "--output",
+        "./results/eval_full/answers.jsonl"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "E-2b. judge 채점 (전체 코퍼스)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/judge.py",
+      "args": [
+        "--answers",
+        "./results/eval_full/answers.jsonl",
+        "--output",
+        "./results/eval_full/judgements.jsonl",
+        "--reuse-from",
+        "./results/eval/judgements.jsonl",
+        "--reuse-systems",
+        "oracle"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "E-3b. 점수 계산 (전체 코퍼스)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/score.py",
+      "args": [
+        "--answers",
+        "./results/eval_full/answers.jsonl",
+        "--judgements",
+        "./results/eval_full/judgements.jsonl",
+        "--output",
+        "./results/eval_full/scores.json",
+        "--judge-check",
+        "./results/eval_full/judge_check.xlsx"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
     }
   ]
 }

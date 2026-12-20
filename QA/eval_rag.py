@@ -60,11 +60,25 @@ def text_units(doc: dict, window: int = 3, stride: int = 2) -> list[str]:
     return units
 
 
-def fact_units(doc: dict, with_qualifiers: bool) -> list[str]:
+def entity_name(mentions: list, with_aliases: bool, max_aliases: int = 3) -> str:
+    """First mention's name, plus up to max_aliases other distinct mention names in brackets."""
+    name = mentions[0]["name"]
+    if not with_aliases:
+        return name
+    seen, aliases = {name.lower()}, []
+    for m in mentions[1:]:
+        if m["name"].lower() not in seen:
+            seen.add(m["name"].lower())
+            aliases.append(m["name"])
+    return name + (f" ({'; '.join(aliases[:max_aliases])})" if aliases else "")
+
+
+def fact_units(doc: dict, with_qualifiers: bool, with_aliases: bool = False) -> list[str]:
     vs = doc["vertexSet"]
     seen, units = set(), []
     for lbl in doc["labels"]:
-        base = f"{vs[lbl['h']][0]['name']} | {RELATION_MAP.get(lbl['r'], lbl['r'])} | {vs[lbl['t']][0]['name']}"
+        head, tail = entity_name(vs[lbl["h"]], with_aliases), entity_name(vs[lbl["t"]], with_aliases)
+        base = f"{head} | {RELATION_MAP.get(lbl['r'], lbl['r'])} | {tail}"
         quals = lbl.get("qualifiers", []) if with_qualifiers else []
         unit = base + ("".join(f" | {q['qualifier']}: {q['qualifier_value']}" for q in quals))
         if unit not in seen:  # without qualifiers, edges that differed only by qualifier collapse
@@ -73,11 +87,11 @@ def fact_units(doc: dict, with_qualifiers: bool) -> list[str]:
     return units
 
 
-def build_units(docs: dict) -> dict:
+def build_units(docs: dict, with_aliases: bool = False) -> dict:
     out = {s: [] for s in ("text", "triple", "hyper")}
     for title, doc in docs.items():
-        for s, units in (("text", text_units(doc)), ("triple", fact_units(doc, False)),
-                         ("hyper", fact_units(doc, True))):
+        for s, units in (("text", text_units(doc)), ("triple", fact_units(doc, False, with_aliases)),
+                         ("hyper", fact_units(doc, True, with_aliases))):
             out[s] += [{"title": title, "text": f"[{title}] {u}"} for u in units]
     return out
 
@@ -166,16 +180,17 @@ def main(args):
                 d = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if d["title"] in corpus_titles:
+            if args.corpus == "all" or d["title"] in corpus_titles:
                 docs[d["title"]] = d
     missing = {q["title"] for q in questions} - set(docs)
     if missing:
         raise SystemExit(f"🛑 v7 파일에 없는 QA 문서가 있습니다: {sorted(missing)[:5]}")
 
     systems = [s for s in args.systems.split(",") if s]
-    units = build_units(docs)
-    print(f"📚 코퍼스 문서 {len(docs)}개 | 검색 단위: " +
-          ", ".join(f"{s} {len(units[s])}" for s in units) + f" | 검색기 {args.retriever}")
+    units = build_units(docs, args.aliases)
+    print(f"📚 코퍼스 문서 {len(docs)}개 ({args.corpus}) | 검색 단위: " +
+          ", ".join(f"{s} {len(units[s])}" for s in units) +
+          f" | 검색기 {args.retriever} | 별칭 {'on' if args.aliases else 'off'}")
     names = {" ".join(tokens(m["name"])) for d in docs.values() for ent in d["vertexSet"] for m in ent}
 
     scorers = {}
@@ -185,12 +200,21 @@ def main(args):
         texts = [u["text"] for u in units[s]]
         scorers[s] = Dense(texts, args.embed_model) if args.retriever == "dense" else BM25(texts)
 
+    os.makedirs(os.path.dirname(args.output), exist_ok=True)
     done = set()
     if os.path.exists(args.output):
         done = {(r["qid"], r["system"]) for r in load_jsonl(args.output)}
+    reuse = [s for s in args.reuse_systems.split(",") if s]
+    if args.reuse_from and reuse:
+        copied = [r for r in load_jsonl(args.reuse_from)
+                  if r["system"] in reuse and (r["qid"], r["system"]) not in done]
+        with open(args.output, "a", encoding="utf-8") as f:
+            for r in copied:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        done |= {(r["qid"], r["system"]) for r in copied}
+        print(f"♻️ {args.reuse_from} 에서 {', '.join(reuse)} 답변 {len(copied)}개를 그대로 가져왔습니다")
     todo = [(q, s) for q in questions for s in systems if (q["qid"], s) not in done]
     print(f"🚀 리더 {os.getenv('LLM_MODEL')} | 질문 {len(questions)} × 시스템 {len(systems)} | 남은 호출 {len(todo)}")
-    os.makedirs(os.path.dirname(args.output), exist_ok=True)
 
     t_run = time.time()
     for k, (q, s) in enumerate(todo, 1):
@@ -209,7 +233,8 @@ def main(args):
         if result is None:
             raise SystemExit(f"🛑 {q['qid']} / {s} 에서 3번 연속 실패. 다시 실행하면 이어서 진행됩니다.")
         rec = {"qid": q["qid"], "system": s, "prediction": result.answer, "context": context,
-               "retriever": args.retriever, "budget": args.budget, "reader": os.getenv("LLM_MODEL")}
+               "retriever": args.retriever, "budget": args.budget, "reader": os.getenv("LLM_MODEL"),
+               "corpus": args.corpus, "aliases": args.aliases}
         with open(args.output, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         avg = (time.time() - t_run) / k
@@ -229,4 +254,10 @@ if __name__ == "__main__":
     p.add_argument("--embed-model", default="BAAI/bge-small-en-v1.5")
     p.add_argument("--budget", type=int, default=600, help="context budget in words (about 800 tokens)")
     p.add_argument("--entity-bonus", type=float, default=0.1)
+    p.add_argument("--corpus", choices=["split", "all"], default="split",
+                   help="split: QA docs + 300 distractors; all: every v7 document")
+    p.add_argument("--aliases", action="store_true",
+                   help="write other mention names of each entity next to its name in fact units")
+    p.add_argument("--reuse-from", default="", help="answers.jsonl of an earlier run to copy answers from")
+    p.add_argument("--reuse-systems", default="", help="systems whose answers are copied, e.g. text,oracle")
     main(p.parse_args())
