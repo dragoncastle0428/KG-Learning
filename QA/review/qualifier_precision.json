@@ -1,0 +1,135 @@
+{
+ "labelled": 200,
+ "triple_precision": {
+  "n": 200,
+  "precision": 0.78,
+  "ci95": [
+   0.718,
+   0.832
+  ]
+ },
+ "qualifier_precision": {
+  "n": 156,
+  "precision": 0.641,
+  "ci95": [
+   0.563,
+   0.712
+  ],
+  "labels": {
+   "correct": 100,
+   "entity_description": 16,
+   "wrong_value": 14,
+   "other_relation": 26
+  }
+ },
+ "by_source": {
+  "gold": {
+   "n": 87,
+   "precision": 0.598,
+   "ci95": [
+    0.493,
+    0.694
+   ],
+   "labels": {
+    "correct": 52,
+    "entity_description": 10,
+    "wrong_value": 7,
+    "other_relation": 18
+   }
+  },
+  "llm/both": {
+   "n": 69,
+   "precision": 0.696,
+   "ci95": [
+    0.579,
+    0.792
+   ],
+   "labels": {
+    "correct": 48,
+    "entity_description": 6,
+    "other_relation": 8,
+    "wrong_value": 7
+   }
+  }
+ },
+ "by_type": {
+  "HOW": {
+   "n": 7,
+   "precision": 0.571,
+   "ci95": [
+    0.25,
+    0.842
+   ],
+   "labels": {
+    "other_relation": 1,
+    "correct": 4,
+    "wrong_value": 2
+   }
+  },
+  "WHAT": {
+   "n": 66,
+   "precision": 0.515,
+   "ci95": [
+    0.397,
+    0.632
+   ],
+   "labels": {
+    "correct": 34,
+    "entity_description": 12,
+    "wrong_value": 11,
+    "other_relation": 9
+   }
+  },
+  "WHEN": {
+   "n": 41,
+   "precision": 0.756,
+   "ci95": [
+    0.607,
+    0.862
+   ],
+   "labels": {
+    "correct": 31,
+    "other_relation": 7,
+    "entity_description": 2,
+    "wrong_value": 1
+   }
+  },
+  "WHERE": {
+   "n": 28,
+   "precision": 0.75,
+   "ci95": [
+    0.566,
+    0.873
+   ],
+   "labels": {
+    "correct": 21,
+    "entity_description": 1,
+    "other_relation": 6
+   }
+  },
+  "WHO": {
+   "n": 6,
+   "precision": 0.833,
+   "ci95": [
+    0.436,
+    0.97
+   ],
+   "labels": {
+    "correct": 5,
+    "entity_description": 1
+   }
+  },
+  "WHY": {
+   "n": 8,
+   "precision": 0.625,
+   "ci95": [
+    0.306,
+    0.863
+   ],
+   "labels": {
+    "correct": 5,
+    "other_relation": 3
+   }
+  }
+ }
+}
