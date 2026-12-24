@@ -5,6 +5,9 @@ Systems (only the retrieval units differ; retriever, budget, reader and prompt a
   triple  v7 triples as "head | relation | tail" (qualifiers removed)
   hyper   the same v7 triples with their qualifiers appended
   oracle  the question's evidence sentences (upper bound for the reader)
+  redocred  only the original Re-DocRED triples, without the added triples or qualifiers
+  shuffled  the hyper contexts of --shuffle-from, with the qualifiers of each document
+            attached to the wrong facts (same facts, same words, wrong links)
   closed  no context at all (what the reader already knows; only useful with --reader-prompt guess)
 
 Retrieval: every unit gets a dense (or BM25) similarity score to the question,
@@ -25,6 +28,7 @@ import argparse
 import json
 import math
 import os
+import random
 import re
 import sys
 import time
@@ -97,14 +101,21 @@ def entity_name(mentions: list, with_aliases: bool, max_aliases: int = 3) -> str
     return name + (f" ({'; '.join(aliases[:max_aliases])})" if aliases else "")
 
 
-def fact_units(doc: dict, with_qualifiers: bool, with_aliases: bool = False) -> list[str]:
+def fact_parts(doc: dict, lbl: dict, with_aliases: bool) -> tuple[str, str]:
+    """One edge as ("head | relation | tail", " | WHEN: ... | WHERE: ...")."""
     vs = doc["vertexSet"]
+    head, tail = entity_name(vs[lbl["h"]], with_aliases), entity_name(vs[lbl["t"]], with_aliases)
+    return (f"{head} | {RELATION_MAP.get(lbl['r'], lbl['r'])} | {tail}",
+            "".join(f" | {q['qualifier']}: {q['qualifier_value']}" for q in lbl.get("qualifiers", [])))
+
+
+def fact_units(doc: dict, with_qualifiers: bool, with_aliases: bool = False, gold_only: bool = False) -> list[str]:
     seen, units = set(), []
     for lbl in doc["labels"]:
-        head, tail = entity_name(vs[lbl["h"]], with_aliases), entity_name(vs[lbl["t"]], with_aliases)
-        base = f"{head} | {RELATION_MAP.get(lbl['r'], lbl['r'])} | {tail}"
-        quals = lbl.get("qualifiers", []) if with_qualifiers else []
-        unit = base + ("".join(f" | {q['qualifier']}: {q['qualifier_value']}" for q in quals))
+        if gold_only and lbl.get("source") not in ("gold", "both"):
+            continue
+        base, quals = fact_parts(doc, lbl, with_aliases)
+        unit = base + (quals if with_qualifiers else "")
         if unit not in seen:  # without qualifiers, edges that differed only by qualifier collapse
             seen.add(unit)
             units.append(unit)
@@ -112,11 +123,31 @@ def fact_units(doc: dict, with_qualifiers: bool, with_aliases: bool = False) -> 
 
 
 def build_units(docs: dict, with_aliases: bool = False) -> dict:
-    out = {s: [] for s in ("text", "triple", "hyper")}
+    out = {s: [] for s in ("text", "triple", "hyper", "redocred")}
     for title, doc in docs.items():
         for s, units in (("text", text_units(doc)), ("triple", fact_units(doc, False, with_aliases)),
-                         ("hyper", fact_units(doc, True, with_aliases))):
+                         ("hyper", fact_units(doc, True, with_aliases)),
+                         ("redocred", fact_units(doc, False, with_aliases, gold_only=True))):
             out[s] += [{"title": title, "text": f"[{title}] {u}"} for u in units]
+    return out
+
+
+def shuffle_qualifiers(context: list[str], docs: dict, with_aliases: bool, seed: str) -> list[str]:
+    """The same retrieved facts, with the qualifiers of each document moved to another of its facts."""
+    parts = {}
+    for title in {c[1:].split("] ", 1)[0] for c in context}:
+        for lbl in docs[title]["labels"]:
+            base, quals = fact_parts(docs[title], lbl, with_aliases)
+            parts[f"[{title}] {base}{quals}"] = (title, f"[{title}] {base}", quals)
+    missing = [c for c in context if c not in parts]
+    if missing:
+        raise SystemExit(f"🛑 v7 파일에서 찾을 수 없는 사실이 컨텍스트에 있습니다: {missing[:2]}")
+    out, rng = list(context), random.Random(seed)
+    for title in sorted({parts[c][0] for c in context}):
+        idx = [i for i, c in enumerate(context) if parts[c][0] == title and parts[c][2]]
+        rng.shuffle(idx)
+        for i, j in zip(idx, idx[1:] + idx[:1]):  # each fact takes the qualifiers of the next one
+            out[i] = parts[context[i]][1] + parts[context[j]][2]
     return out
 
 
@@ -215,9 +246,14 @@ def main(args):
     if args.context_from:
         fixed = {(r["qid"], r["system"]): r for r in load_jsonl(args.context_from)}
         lost = [(q["qid"], s) for q in questions for s in systems
-                if s not in ("oracle", "closed") and (q["qid"], s) not in fixed]
+                if s not in ("oracle", "closed", "shuffled") and (q["qid"], s) not in fixed]
         if lost:
             raise SystemExit(f"🛑 {args.context_from} 에 컨텍스트가 없는 항목이 있습니다: {lost[:5]}")
+    hyper_contexts = {}
+    if "shuffled" in systems and not all((q["qid"], "shuffled") in fixed for q in questions):
+        if not args.shuffle_from:
+            raise SystemExit("🛑 shuffled 는 --shuffle-from (hyper 답변이 있는 answers.jsonl) 이 필요합니다")
+        hyper_contexts = {r["qid"]: r["context"] for r in load_jsonl(args.shuffle_from) if r["system"] == "hyper"}
     units = {} if fixed else build_units(docs, args.aliases)
     if fixed:
         print(f"📚 {args.context_from} 의 컨텍스트를 그대로 사용 | 리더 프롬프트 {args.reader_prompt}")
@@ -229,7 +265,7 @@ def main(args):
 
     scorers = {}
     for s in systems:
-        if s in ("oracle", "closed") or fixed:
+        if s in ("oracle", "closed", "shuffled") or fixed:
             continue
         texts = [u["text"] for u in units[s]]
         scorers[s] = Dense(texts, args.embed_model) if args.retriever == "dense" else BM25(texts)
@@ -256,8 +292,10 @@ def main(args):
             context = [f"[{q['title']}] {line.split('] ', 1)[-1]}" for line in q["evidence"].split("\n") if line]
         elif s == "closed":
             context = []
-        elif fixed:
+        elif (q["qid"], s) in fixed:
             context = fixed[(q["qid"], s)]["context"]
+        elif s == "shuffled":
+            context = shuffle_qualifiers(hyper_contexts[q["qid"]], docs, args.aliases, q["qid"])
         else:
             context = retrieve(q["question"], units[s], scorers[s].scores(q["question"]),
                                question_entities(q["question"], names), args.budget, args.entity_bonus)
@@ -305,4 +343,5 @@ if __name__ == "__main__":
     p.add_argument("--reader-prompt", choices=sorted(READERS), default="abstain",
                    help='abstain: "unknown" is allowed; guess: always give the most likely answer')
     p.add_argument("--context-from", default="", help="answers.jsonl of an earlier run whose contexts are used as they are")
+    p.add_argument("--shuffle-from", default="", help="answers.jsonl whose hyper contexts are used for the shuffled system")
     main(p.parse_args())

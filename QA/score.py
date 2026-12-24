@@ -122,21 +122,23 @@ def main(args):
                 "c1_confusion": round(sum(cs) / len(cs), 4) if cs else None,
             }
 
-    for other in ("triple", "text"):
-        if "hyper" not in rows or other not in rows:
+    pairs = [("hyper", "triple"), ("hyper", "text"), ("hyper", "shuffled"), ("shuffled", "triple"),
+             ("triple", "redocred"), ("hyper", "redocred")]
+    for one, other in pairs:
+        if one not in rows or other not in rows:
             continue
         for g in ("all", "C", "S"):
-            qids = [qid for qid in rows["hyper"] if qid in rows[other] and groups[g](questions[qid]["type"])]
+            qids = [qid for qid in rows[one] if qid in rows[other] and groups[g](questions[qid]["type"])]
             if not qids:
                 continue
-            use_judge = all(rows[s][qid]["judge"] is not None for s in ("hyper", other) for qid in qids)
+            use_judge = all(rows[s][qid]["judge"] is not None for s in (one, other) for qid in qids)
             key = "judge" if use_judge else "em"
-            a = [bool(rows["hyper"][qid][key]) for qid in qids]
+            a = [bool(rows[one][qid][key]) for qid in qids]
             b = [bool(rows[other][qid][key]) for qid in qids]
-            report["tests"][f"hyper_vs_{other}_{g}"] = {
+            report["tests"][f"{one}_vs_{other}_{g}"] = {
                 "n": len(qids), "metric": key, "mcnemar_p": round(mcnemar_p(a, b), 4),
-                "f1_diff": round(sum(rows["hyper"][q]["f1"] - rows[other][q]["f1"] for q in qids) / len(qids), 4),
-                "f1_diff_ci95": bootstrap_diff([rows["hyper"][q]["f1"] for q in qids],
+                "f1_diff": round(sum(rows[one][q]["f1"] - rows[other][q]["f1"] for q in qids) / len(qids), 4),
+                "f1_diff_ci95": bootstrap_diff([rows[one][q]["f1"] for q in qids],
                                                [rows[other][q]["f1"] for q in qids]),
             }
 
@@ -145,7 +147,7 @@ def main(args):
         json.dump(report, f, ensure_ascii=False, indent=1)
 
     print(f"{'system':8s} {'group':5s} {'n':>4s} {'EM':>6s} {'F1':>6s} {'judge':>6s} {'recall':>7s} {'C1conf':>7s}")
-    for system in ("closed", "text", "triple", "hyper", "oracle"):
+    for system in ("closed", "text", "redocred", "triple", "shuffled", "hyper", "oracle"):
         for g, m in report["systems"].get(system, {}).items():
             if g in ("all", "C", "S"):
                 fmt = lambda v: "   -  " if v is None else f"{v:6.3f}"
