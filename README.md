@@ -1,4 +1,4 @@
-R# HypeRelDocRED: Do Qualifiers Help GraphRAG?
+# HypeRelDocRED: Do Qualifiers Help GraphRAG?
 
 Knowledge graphs for RAG usually store facts as triples `(head, relation, tail)` and lose *when*, *where* or *in what role* a fact holds. This project adds that context back as typed **qualifiers** and measures how much they help question answering when everything else stays the same.
 
