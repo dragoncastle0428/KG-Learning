@@ -236,6 +236,59 @@
       ],
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal"
+    },
+    {
+      "name": "E-1c. RAG 답변: unknown 없이 추측 (triple, hyper, 문맥 없음)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/eval_rag.py",
+      "args": [
+        "--systems",
+        "triple,hyper,closed",
+        "--reader-prompt",
+        "guess",
+        "--context-from",
+        "./results/eval_full/answers.jsonl",
+        "--output",
+        "./results/eval_guess/answers.jsonl"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "E-2c. judge 채점 (추측 실험)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/judge.py",
+      "args": [
+        "--answers",
+        "./results/eval_guess/answers.jsonl",
+        "--output",
+        "./results/eval_guess/judgements.jsonl"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "E-3c. 점수 계산 (추측 실험)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/QA/score.py",
+      "args": [
+        "--answers",
+        "./results/eval_guess/answers.jsonl",
+        "--judgements",
+        "./results/eval_guess/judgements.jsonl",
+        "--output",
+        "./results/eval_guess/scores.json",
+        "--judge-check",
+        "./results/eval_guess/judge_check.xlsx"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
     }
   ]
 }

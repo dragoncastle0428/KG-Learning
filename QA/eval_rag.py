@@ -5,6 +5,7 @@ Systems (only the retrieval units differ; retriever, budget, reader and prompt a
   triple  v7 triples as "head | relation | tail" (qualifiers removed)
   hyper   the same v7 triples with their qualifiers appended
   oracle  the question's evidence sentences (upper bound for the reader)
+  closed  no context at all (what the reader already knows; only useful with --reader-prompt guess)
 
 Retrieval: every unit gets a dense (or BM25) similarity score to the question,
 plus a fixed bonus when it mentions an entity named in the question. Units are
@@ -12,6 +13,11 @@ taken by score until the context budget (in words) is full. Each unit starts
 with its document title, for every system alike.
 
 The corpus is the QA documents plus the distractor documents from split.json.
+--reader-prompt guess asks for a best guess instead of allowing "unknown", to
+check how much of a system's error is the reader abstaining. --context-from
+answers with exactly the contexts of an earlier run, so only the prompt differs
+(and no retrieval index has to be built).
+
 Reader calls go to LLM_MODEL (Qwen) one at a time. Answers are appended to
 results/eval/answers.jsonl, so a stopped run continues where it left off.
 """
@@ -30,11 +36,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "Dataset"))
 from enrich_v7 import RELATION_MAP  # noqa: E402
 from llm_backend import last_call_info, llm_call  # noqa: E402
 
-SYSTEMS = ["text", "triple", "hyper", "oracle"]
+SYSTEMS = ["text", "triple", "hyper", "oracle"]  # default run; "closed" only on request
 
 
 class Answer(BaseModel):
     answer: str = Field(description="Short answer, or 'unknown' if the context does not contain it")
+
+
+class Guess(BaseModel):
+    answer: str = Field(description="Short answer; the most likely one if the context does not settle it")
 
 
 READER_PROMPT = """Answer the question using only the context below. Give a short answer
@@ -47,6 +57,20 @@ contain the answer, answer "unknown".
 [Question]
 {question}
 """
+
+GUESS_PROMPT = """Answer the question using the context below. Give a short answer
+(a name, date, place or short phrase), not a sentence. If the context does not
+settle the answer, give the single most likely answer. Always give an answer;
+never answer "unknown".
+
+[Context]
+{context}
+
+[Question]
+{question}
+"""
+
+READERS = {"abstain": (READER_PROMPT, Answer), "guess": (GUESS_PROMPT, Guess)}
 
 
 # ── Retrieval units ─────────────────────────────────────────────────────────
@@ -187,15 +211,25 @@ def main(args):
         raise SystemExit(f"🛑 v7 파일에 없는 QA 문서가 있습니다: {sorted(missing)[:5]}")
 
     systems = [s for s in args.systems.split(",") if s]
-    units = build_units(docs, args.aliases)
-    print(f"📚 코퍼스 문서 {len(docs)}개 ({args.corpus}) | 검색 단위: " +
-          ", ".join(f"{s} {len(units[s])}" for s in units) +
-          f" | 검색기 {args.retriever} | 별칭 {'on' if args.aliases else 'off'}")
+    fixed = {}
+    if args.context_from:
+        fixed = {(r["qid"], r["system"]): r for r in load_jsonl(args.context_from)}
+        lost = [(q["qid"], s) for q in questions for s in systems
+                if s not in ("oracle", "closed") and (q["qid"], s) not in fixed]
+        if lost:
+            raise SystemExit(f"🛑 {args.context_from} 에 컨텍스트가 없는 항목이 있습니다: {lost[:5]}")
+    units = {} if fixed else build_units(docs, args.aliases)
+    if fixed:
+        print(f"📚 {args.context_from} 의 컨텍스트를 그대로 사용 | 리더 프롬프트 {args.reader_prompt}")
+    else:
+        print(f"📚 코퍼스 문서 {len(docs)}개 ({args.corpus}) | 검색 단위: " +
+              ", ".join(f"{s} {len(units[s])}" for s in units) +
+              f" | 검색기 {args.retriever} | 별칭 {'on' if args.aliases else 'off'}")
     names = {" ".join(tokens(m["name"])) for d in docs.values() for ent in d["vertexSet"] for m in ent}
 
     scorers = {}
     for s in systems:
-        if s == "oracle":
+        if s in ("oracle", "closed") or fixed:
             continue
         texts = [u["text"] for u in units[s]]
         scorers[s] = Dense(texts, args.embed_model) if args.retriever == "dense" else BM25(texts)
@@ -220,13 +254,18 @@ def main(args):
     for k, (q, s) in enumerate(todo, 1):
         if s == "oracle":
             context = [f"[{q['title']}] {line.split('] ', 1)[-1]}" for line in q["evidence"].split("\n") if line]
+        elif s == "closed":
+            context = []
+        elif fixed:
+            context = fixed[(q["qid"], s)]["context"]
         else:
             context = retrieve(q["question"], units[s], scorers[s].scores(q["question"]),
                                question_entities(q["question"], names), args.budget, args.entity_bonus)
-        prompt = READER_PROMPT.format(context="\n".join(f"- {c}" for c in context), question=q["question"])
+        template, schema = READERS[args.reader_prompt]
+        prompt = template.format(context="\n".join(f"- {c}" for c in context) or "(none)", question=q["question"])
         result = None
         for attempt in range(1, 4):
-            result = llm_call(prompt, Answer)
+            result = llm_call(prompt, schema)
             if result is not None:
                 break
             time.sleep(10)
@@ -234,7 +273,10 @@ def main(args):
             raise SystemExit(f"🛑 {q['qid']} / {s} 에서 3번 연속 실패. 다시 실행하면 이어서 진행됩니다.")
         rec = {"qid": q["qid"], "system": s, "prediction": result.answer, "context": context,
                "retriever": args.retriever, "budget": args.budget, "reader": os.getenv("LLM_MODEL"),
-               "corpus": args.corpus, "aliases": args.aliases}
+               "corpus": args.corpus, "aliases": args.aliases, "reader_prompt": args.reader_prompt}
+        if fixed and (q["qid"], s) in fixed:  # settings of the run the context came from
+            rec.update({k: fixed[(q["qid"], s)][k] for k in ("retriever", "budget", "corpus", "aliases")
+                        if k in fixed[(q["qid"], s)]})
         with open(args.output, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         avg = (time.time() - t_run) / k
@@ -260,4 +302,7 @@ if __name__ == "__main__":
                    help="write other mention names of each entity next to its name in fact units")
     p.add_argument("--reuse-from", default="", help="answers.jsonl of an earlier run to copy answers from")
     p.add_argument("--reuse-systems", default="", help="systems whose answers are copied, e.g. text,oracle")
+    p.add_argument("--reader-prompt", choices=sorted(READERS), default="abstain",
+                   help='abstain: "unknown" is allowed; guess: always give the most likely answer')
+    p.add_argument("--context-from", default="", help="answers.jsonl of an earlier run whose contexts are used as they are")
     main(p.parse_args())

@@ -145,7 +145,7 @@ def main(args):
         json.dump(report, f, ensure_ascii=False, indent=1)
 
     print(f"{'system':8s} {'group':5s} {'n':>4s} {'EM':>6s} {'F1':>6s} {'judge':>6s} {'recall':>7s} {'C1conf':>7s}")
-    for system in ("text", "triple", "hyper", "oracle"):
+    for system in ("closed", "text", "triple", "hyper", "oracle"):
         for g, m in report["systems"].get(system, {}).items():
             if g in ("all", "C", "S"):
                 fmt = lambda v: "   -  " if v is None else f"{v:6.3f}"
