@@ -238,13 +238,13 @@
       "console": "integratedTerminal"
     },
     {
-      "name": "E-1c. RAG 답변: unknown 없이 추측 (triple, hyper, 문맥 없음)",
+      "name": "E-1c. RAG 답변: unknown 없이 추측 (text, triple, hyper, 문맥 없음)",
       "type": "debugpy",
       "request": "launch",
       "program": "${workspaceFolder}/QA/eval_rag.py",
       "args": [
         "--systems",
-        "triple,hyper,closed",
+        "text,triple,hyper,closed",
         "--reader-prompt",
         "guess",
         "--context-from",
